@@ -1,10 +1,11 @@
-"""台灣零售通路資料擷取模組（對應專題計畫書第二節）。
+"""台灣零售通路資料擷取模組（支援 NVIDIA RTX 50 + AMD RX 9000 跨陣營與商品縮圖擷取）。
 
 支援資料來源：
 1. 原價屋 Coolpc（公開估價單 HTML 解析）
-2. PChome 24h（公開搜尋 JSON API）
-3. 欣亞數位 Sinya（公開頁面/JSON 嘗試擷取，遇反爬蟲或改版優雅降級）
-4. 比價網 / 自訂歷史 CSV 匯入
+2. PChome 24h（公開搜尋 JSON API，含商品縮圖擷取）
+3. 欣亞數位 Sinya（公開估價 JSON API，含商品縮圖擷取，遇改版優雅降級）
+4. 原價屋時光機 pc.stonks.tw（歷史快照與區間價格補齊）
+5. 比價網 / 自訂歷史 CSV 匯入
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from .cleaner import clean_quote_record
-from .config import PCHOME_SEARCH_QUERIES, TARGET_CHIPS
+from .config import PCHOME_SEARCH_QUERIES
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -46,8 +47,21 @@ class ScrapeReport:
     records: list[dict] = field(default_factory=list)
 
 
+def _normalize_image_url(raw_img: str, base_host: str = "") -> str:
+    img = str(raw_img or "").strip()
+    if not img:
+        return ""
+    if img.startswith(("http://", "https://")):
+        return img
+    if img.startswith("//"):
+        return f"https:{img}"
+    if base_host:
+        return f"{base_host.rstrip('/')}/{img.lstrip('/')}"
+    return ""
+
+
 def parse_coolpc_html(html_text: str, quote_date: str) -> tuple[int, list[dict]]:
-    """解析原價屋 evaluate.php 的 HTML，抽出目標顯示卡報價。"""
+    """解析原價屋 evaluate.php 的 HTML，抽出目標顯示卡報價（NVIDIA RTX 50 + AMD RX 9000）。"""
     soup = BeautifulSoup(html_text, "lxml")
 
     # 動態尋找顯示卡對應的 <select>（原價屋通常為 name='n12'，同時以內容關鍵字防呆）
@@ -55,7 +69,7 @@ def parse_coolpc_html(html_text: str, quote_date: str) -> tuple[int, list[dict]]
     if vga_select is None:
         for sel in soup.find_all("select"):
             sample_text = sel.get_text(" ", strip=True)[:2000]
-            if "RTX 50" in sample_text or "RTX50" in sample_text or "顯示卡" in sample_text:
+            if "RTX 50" in sample_text or "RTX50" in sample_text or "RX 90" in sample_text or "顯示卡" in sample_text:
                 vga_select = sel
                 break
 
@@ -130,9 +144,9 @@ def scrape_coolpc(quote_date: Optional[str] = None, timeout: int = 15) -> Scrape
 
 
 def scrape_pchome(quote_date: Optional[str] = None, timeout: int = 15) -> ScrapeReport:
-    """透過 PChome 24h 公開搜尋 API 抓取 RTX 5060～5090 顯示卡報價。"""
+    """透過 PChome 24h 公開搜尋 API（v4.3）抓取目標顯示卡報價與商品縮圖。"""
     qdate = quote_date or dt.date.today().isoformat()
-    api_url = "https://ecshweb.pchome.com.tw/search/v3.3/all/results"
+    api_url = "https://ecshweb.pchome.com.tw/search/v4.3/all/results"
 
     raw_count = 0
     cleaned_map: dict[tuple[str, str], dict] = {}
@@ -147,18 +161,27 @@ def scrape_pchome(quote_date: Optional[str] = None, timeout: int = 15) -> Scrape
                     resp = requests.get(api_url, params=params, headers=DEFAULT_HEADERS, timeout=timeout)
                     resp.raise_for_status()
                     payload = resp.json()
-                    prods = payload.get("prods") or []
+                    # 相容 PChome v4.3 (Prods/Name/Price/PicB) 與舊版小寫鍵名
+                    prods = payload.get("Prods") or payload.get("prods") or []
                     if not prods:
                         break
                     for item in prods:
-                        title = str(item.get("name") or "")
-                        price = int(item.get("price") or 0)
-                        prod_id = str(item.get("Id") or "")
+                        title = str(item.get("Name") or item.get("name") or "")
+                        price = int(item.get("Price") or item.get("price") or 0)
+                        prod_id = str(item.get("Id") or item.get("id") or "")
                         if not title or price <= 0:
                             continue
                         # PChome 顯示卡與零組件分類代號為 DRAD / DSBC，過濾筆電（DHA*）等整機品項
                         if prod_id and not prod_id.startswith(("DRAD", "DSBC")):
                             continue
+                        raw_pic = str(
+                            item.get("PicB")
+                            or item.get("PicS")
+                            or item.get("picB")
+                            or item.get("picS")
+                            or ""
+                        )
+                        image_url = _normalize_image_url(raw_pic, base_host="https://cs-a.ecimg.tw")
                         raw_count += 1
                         rec = clean_quote_record(
                             quote_date=qdate,
@@ -167,6 +190,7 @@ def scrape_pchome(quote_date: Optional[str] = None, timeout: int = 15) -> Scrape
                             price_twd=price,
                             stock_status=None,
                             source_url=f"https://24h.pchome.com.tw/prod/{prod_id}" if prod_id else "",
+                            image_url=image_url,
                             data_source="live",
                         )
                         if rec:
@@ -190,7 +214,7 @@ def scrape_pchome(quote_date: Optional[str] = None, timeout: int = 15) -> Scrape
 
 
 def parse_sinya_api_prods(items: list[dict], quote_date: str) -> tuple[int, list[dict]]:
-    """解析欣亞數位 diy/api_prods JSON 清單，抽出獨立顯示卡（diy_id='5'）目標型號。"""
+    """解析欣亞數位 diy/api_prods JSON 清單，抽出獨立顯示卡（diy_id='5'）目標型號與商品縮圖。"""
     raw_count = 0
     cleaned_map: dict[tuple[str, str], dict] = {}
 
@@ -217,6 +241,11 @@ def parse_sinya_api_prods(items: list[dict], quote_date: str) -> tuple[int, list
             if any(k in stock_text for k in ("缺貨", "售完", "補貨", "停產"))
             else None
         )
+        # 欣亞 API 的 `image` 欄位為完整圖片網址，`prod_img` 僅為檔名，須優先取 `image`
+        raw_img = str(item.get("image") or item.get("img") or "")
+        if not raw_img and item.get("prod_img"):
+            raw_img = f"https://www.sinya.com.tw/upload/prod/{str(item['prod_img']).lstrip('/')}"
+        image_url = _normalize_image_url(raw_img, base_host="https://www.sinya.com.tw")
 
         raw_count += 1
         rec = clean_quote_record(
@@ -226,6 +255,7 @@ def parse_sinya_api_prods(items: list[dict], quote_date: str) -> tuple[int, list
             price_twd=price_twd,
             stock_status=explicit_stock,
             source_url=f"https://www.sinya.com.tw/prod/{prod_id}",
+            image_url=image_url,
             data_source="live",
         )
         if rec:
@@ -306,13 +336,13 @@ def parse_stonks_product_history(
             elif kind == "加購":
                 continue
 
-            # 若只驗證基本格式即可快速建立模板，再展開每日日期
+            # 傳入 stock_status=None，讓標題中的「售完／缺貨」關鍵字能被正確辨識
             template = clean_quote_record(
                 quote_date=run_s_date.isoformat(),
                 store="原價屋",
                 raw_title=title,
                 price_twd=price_twd,
-                stock_status="in_stock",
+                stock_status=None,
                 source_url=f"https://pc.stonks.tw/history.html?product={pid}",
                 data_source="pc_stonks",
             )
@@ -334,7 +364,7 @@ def scrape_pc_stonks_history(
     end_date: Optional[dt.date] = None,
     timeout: int = 25,
 ) -> ScrapeReport:
-    """從原價屋時光機（pc.stonks.tw）公開 API 擷取近 N 天 RTX 5060～5090 真實歷史報價。"""
+    """從原價屋時光機（pc.stonks.tw）公開 API 擷取近 N 天目標顯卡真實歷史報價（含 RTX 50 與 RX 9000）。"""
     today = end_date or dt.date.today()
     max_hist_date = today - dt.timedelta(days=1)
     min_hist_date = today - dt.timedelta(days=days_back)
@@ -348,7 +378,7 @@ def scrape_pc_stonks_history(
             return ScrapeReport(store="原價屋時光機", success=False, error="無法取得歷史快照清單")
 
         now_ts = int(snaps[-1]["t"])
-        # 取多點時間快照以涵蓋近期上下架的所有 RTX 5060～5090 型號
+        # 取多點時間快照以涵蓋近期上下架的所有目標型號
         offsets = sorted({0, 30, 60, 90, min(days_back, 150)})
         ref_snaps: dict[int, dict] = {}
         for d_ago in offsets:
@@ -365,7 +395,10 @@ def scrape_pc_stonks_history(
             for it in vga_cat.get("items", []):
                 pid = it.get("pid")
                 txt = str(it.get("text") or "").strip()
-                if pid and txt and "RTX" in txt.upper() and any(k in txt for k in ("5060", "5070", "5080", "5090")):
+                upper = txt.upper()
+                is_target_nv = "RTX" in upper and any(k in txt for k in ("5060", "5070", "5080", "5090"))
+                is_target_amd = "RX" in upper and any(k in txt for k in ("9060", "9070"))
+                if pid and txt and (is_target_nv or is_target_amd):
                     pid_titles[int(pid)] = txt
 
         if not pid_titles:
@@ -411,7 +444,7 @@ def scrape_pc_stonks_history(
 
 
 def scrape_all_stores(quote_date: Optional[str] = None) -> list[ScrapeReport]:
-    """並行執行所有目標通路爬蟲（大幅縮短開站自動更新等待時間），單一通路失敗不影響其餘通路。"""
+    """並行執行所有目標通路爬蟲（大幅縮短更新等待時間），單一通路失敗不影響其餘通路。"""
     qdate = quote_date or dt.date.today().isoformat()
     tasks = [
         ("原價屋", scrape_coolpc),
@@ -434,7 +467,7 @@ def parse_history_csv(file_obj_or_path: str | Path | io.IOBase) -> list[dict]:
     """匯入比價網或自行整理之歷史 CSV 報價並套用清洗規則。
 
     必要欄位：quote_date, store, raw_title, price_twd
-    選填欄位：stock_status, source_url
+    選填欄位：stock_status, source_url, image_url
     """
     df = pd.read_csv(file_obj_or_path)
     required_cols = {"quote_date", "store", "raw_title", "price_twd"}
@@ -451,6 +484,7 @@ def parse_history_csv(file_obj_or_path: str | Path | io.IOBase) -> list[dict]:
             price_twd=int(float(row["price_twd"])),
             stock_status=str(row["stock_status"]).strip() if "stock_status" in df.columns and pd.notna(row["stock_status"]) else None,
             source_url=str(row["source_url"]).strip() if "source_url" in df.columns and pd.notna(row["source_url"]) else "",
+            image_url=str(row["image_url"]).strip() if "image_url" in df.columns and pd.notna(row["image_url"]) else "",
             data_source="csv_import",
         )
         if rec:

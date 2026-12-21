@@ -1,47 +1,62 @@
-name: Daily Taiwan GPU Price Update
+name: Daily Taiwan GPU Price Scrape & Alerts
 
 on:
   schedule:
-    # 每天 UTC 02:00 = 台灣時間上午 10:00 自動抓取三大通路最新實價
-    - cron: "0 2 * * *"
+    # 每日台灣時間 11:30 與 20:30 自動抓價並更新雲端資料庫（UTC 03:30 / 12:30）
+    - cron: "30 3,12 * * *"
   workflow_dispatch:
+    inputs:
+      sync_stonks:
+        description: "是否同步補齊原價屋時光機近 120 天歷史（含 AMD RX 9000）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: write
 
 jobs:
-  update-prices:
+  scrape-and-publish:
     runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Taipei
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Scrape live 3-store quotes and refresh DB
+      - name: Run daily scraper and alerts
         env:
-          TZ: Asia/Taipei
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PUBLIC_APP_URL: ${{ secrets.PUBLIC_APP_URL }}
         run: |
-          python run_daily.py --live
-
-      - name: Commit and push updated database
-        env:
-          TZ: Asia/Taipei
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/gpu_prices.db
-          if git diff --cached --quiet; then
-            echo "No database changes to commit."
+          if [ "${{ github.event.inputs.sync_stonks }}" = "true" ]; then
+            python run_daily.py --stonks --days 120 --live --notify
           else
-            git commit -m "chore: daily GPU price update ($(date +'%Y-%m-%d'))"
+            python run_daily.py --live --notify
+          fi
+
+      - name: Commit updated SQLite database
+        run: |
+          git config user.name "gpu-radar-bot"
+          git config user.email "gpu-radar-bot@users.noreply.github.com"
+          if ! git diff --quiet data/gpu_prices.db; then
+            git add data/gpu_prices.db
+            git commit -m "chore(data): auto-update Taiwan GPU prices ($(date +%Y-%m-%d\ %H:%M))"
             git push
+          else
+            echo "No database changes detected."
           fi

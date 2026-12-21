@@ -12,8 +12,12 @@ from gpu_tracker.backtest import run_threshold_sensitivity, run_walk_forward_bac
 from gpu_tracker.cleaner import (
     clean_quote_record,
     extract_brand,
+    extract_card_length_cm,
     extract_chip,
+    extract_cooling_type,
+    extract_warranty_years,
     is_standalone_gpu_product,
+    is_white_edition,
 )
 from gpu_tracker.config import (
     GPU_TIER_LADDER,
@@ -22,9 +26,23 @@ from gpu_tracker.config import (
     SIGNAL_INSUFFICIENT,
     SIGNAL_WAIT,
 )
-from gpu_tracker.db import get_meta, init_db, load_benchmarks, load_quotes, set_meta, upsert_quotes
-from gpu_tracker.metrics import build_daily_sku_series, evaluate_all_skus, summarize_active_bundle_skus
-from gpu_tracker.scrapers import parse_coolpc_html, parse_history_csv, parse_sinya_api_prods, parse_stonks_product_history
+from gpu_tracker.db import init_db, load_benchmarks, load_quotes, load_store_health, save_store_health, upsert_quotes
+from gpu_tracker.metrics import (
+    build_chip_floor_series,
+    build_daily_sku_series,
+    build_store_daily_series,
+    detect_market_alerts,
+    evaluate_all_skus,
+    summarize_active_bundle_skus,
+)
+from gpu_tracker.notifier import format_alerts_text
+from gpu_tracker.scrapers import (
+    ScrapeReport,
+    parse_coolpc_html,
+    parse_history_csv,
+    parse_sinya_api_prods,
+    parse_stonks_product_history,
+)
 from gpu_tracker.seed_data import generate_simulated_history
 
 
@@ -251,7 +269,7 @@ class TestScrapersDatabaseAndBacktest:
 
         quotes_df = load_quotes(db_file)
         bench_df = load_benchmarks(db_file)
-        assert len(bench_df) == 10
+        assert len(bench_df) == 14
 
         eval_df = evaluate_all_skus(quotes_df, bench_df)
         signals_present = set(eval_df["signal"].unique())
@@ -352,11 +370,156 @@ class TestScrapersDatabaseAndBacktest:
         assert int(r0["change_7d_twd"]) == -800
         assert "白色" in r0["search_text"]
 
-    def test_app_meta_persistence_for_auto_refresh(self, tmp_path):
-        db_file = tmp_path / "meta_test.db"
+
+class TestProductV2Upgrades:
+    def test_amd_rx9000_extraction_and_hardware_specs(self):
+        amd_rec = clean_quote_record(
+            "2026-12-19",
+            "原價屋",
+            "藍寶石 極地 PURE RX 9070 XT 16G(3010MHz/32cm/三風扇/註五年)",
+            23990,
+        )
+        assert amd_rec is not None
+        assert amd_rec["brand"] == "SAPPHIRE"
+        assert amd_rec["chip"] == "RX 9070 XT"
+        assert amd_rec["series"] == "PURE"
+        assert amd_rec["vram_gb"] == 16
+        assert amd_rec["length_cm"] == 32.0
+        assert amd_rec["cooling_type"] == "三風扇"
+        assert amd_rec["warranty_years"] == 5
+        assert is_white_edition(amd_rec["raw_title"])
+
+        va_rec = clean_quote_record("2026-12-19", "PChome 24h", "AMD 超微 VASTARMOR 瀚鎧 RX9070XT 超合金 黑 顯示卡", 29990)
+        assert va_rec is not None
+        assert va_rec["brand"] == "VASTARMOR"
+        assert va_rec["series"] == "SUPER ALLOY"
+
+        # 欣亞應優先採用完整 image 網址而非單純檔名 prod_img
+        _, sinya_recs = parse_sinya_api_prods(
+            [
+                {
+                    "diy_id": "5",
+                    "prod_id": "219288",
+                    "sortPrice": 16888,
+                    "prod_name": "映眾 INNO3D RTX 5060 X3 8G",
+                    "stockText": "",
+                    "prod_img": "s219288.png",
+                    "image": "https://www.sinya.com.tw/upload/prod/s219288.png",
+                }
+            ],
+            "2026-12-19",
+        )
+        assert len(sinya_recs) == 1
+        assert sinya_recs[0]["image_url"] == "https://www.sinya.com.tw/upload/prod/s219288.png"
+
+        assert extract_card_length_cm("微星 RTX 5070 12G VENTUS 2X(245mm/雙風扇/四年保)") == 24.5
+        assert extract_cooling_type("技嘉 AORUS RTX 5090 XTREME WATERFORCE") == "水冷"
+        assert extract_warranty_years("華碩 TUF 註冊5年保") == 5
+
+    def test_vram_peer_group_split_fixes_5060ti_16gb_green_signal(self):
+        """驗證 RTX 5060 Ti 8GB 與 16GB 分開計算同級 CPP，16GB 降價時能正確觸發 🟢 推薦入手。"""
+        base = dt.date(2026, 10, 1)
+        rows = []
+        for d in range(60):
+            qdate = (base + dt.timedelta(days=d)).isoformat()
+            # 8GB 版本維持較低價 19,500
+            rows.append(clean_quote_record(qdate, "原價屋", "微星 RTX 5060 Ti 8G VENTUS 2X OC", 19500, "in_stock"))
+            # 兩款 16GB 版本：一款平盤 27,000，另一款從 26,500 降到 24,500（PDR = -7.4% <= -5%）
+            rows.append(clean_quote_record(qdate, "原價屋", "華碩 TUF RTX 5060 Ti 16G GAMING OC", 27000, "in_stock"))
+            p_drop = 24500 if d == 59 else 26500
+            rows.append(clean_quote_record(qdate, "原價屋", "技嘉 RTX 5060 Ti 16G WINDFORCE OC", p_drop, "in_stock"))
+
+        bench_df = pd.DataFrame([{"chip": "RTX 5060 Ti", "score": 16400.0, "vram_gb": 16, "msrp_twd": 15590}])
+        eval_df = evaluate_all_skus(pd.DataFrame(rows), bench_df)
+        giga_16g = eval_df[eval_df["sku_key"] == "GIGABYTE RTX 5060 Ti WINDFORCE OC 16GB"].iloc[0]
+        assert giga_16g["peer_group"] == "RTX 5060 Ti (16GB)"
+        assert giga_16g["signal"] == SIGNAL_BUY
+        assert giga_16g["cost_per_vram_gb"] == pytest.approx(24500 / 16, abs=0.2)
+
+    def test_stonks_sold_out_is_not_marked_in_stock(self):
+        t1 = int(dt.datetime(2026, 10, 1, 12, 0).timestamp())
+        payload = {
+            "id": 999,
+            "kinds": [{"kind": "", "runs": [{"s": t1, "e": t1, "p": 169990}]}],
+            "events": [{"t": t1, "kind": "", "text": "售完.供參考｛微星 RTX5090 32G GAMING TRIO OC｝"}],
+        }
+        recs = parse_stonks_product_history(
+            pid=999,
+            fallback_title="微星 RTX5090 32G GAMING TRIO OC",
+            history_payload=payload,
+            start_date=dt.date(2026, 10, 1),
+            end_date=dt.date(2026, 10, 1),
+        )
+        assert len(recs) == 1
+        assert recs[0]["stock_status"] == "out_of_stock"
+
+    def test_strict_backtest_wait_drop_rate_vs_non_rise_rate(self):
+        """驗證價格黏性持平 0% 時，實質下跌率 (<0%) 不得膨脹成 100%，而未再續漲率 (<=0%) 可區分。"""
+        base = dt.date(2026, 8, 1)
+        rows = []
+        # 前 60 天 20,000，第 60 天起漲到 22,000 並一路持平到第 85 天（14 天後漲跌皆為 0.00%）
+        for d in range(85):
+            qdate = (base + dt.timedelta(days=d)).isoformat()
+            p = 20000 if d < 60 else 22000
+            rows.append(clean_quote_record(qdate, "原價屋", "微星 RTX 5070 12G VENTUS 3X OC", p, "in_stock"))
+
+        bench_df = pd.DataFrame([{"chip": "RTX 5070", "score": 22500.0, "vram_gb": 12, "msrp_twd": 19990}])
+        _, summ = run_walk_forward_backtest(pd.DataFrame(rows), bench_df, horizon_days=14)
+        assert summ["wait_count"] > 0
+        assert summ["wait_episodes"] == 1
+        assert summ["wait_strict_drop_rate_pct"] == 0.0
+        assert summ["wait_non_rise_rate_pct"] == 100.0
+
+    def test_unbundled_alert_store_series_and_health_persistence(self, tmp_path):
+        db_file = tmp_path / "v2.db"
         init_db(db_file)
-        assert get_meta("last_live_refresh_ts", db_path=db_file) is None
-        set_meta("last_live_refresh_ts", "2026-12-11T22:55:00", db_path=db_file)
-        assert get_meta("last_live_refresh_ts", db_path=db_file) == "2026-12-11T22:55:00"
-        set_meta("last_live_refresh_ts", "2026-12-11T23:55:00", db_path=db_file)
-        assert get_meta("last_live_refresh_ts", db_path=db_file) == "2026-12-11T23:55:00"
+        save_store_health([ScrapeReport(store="原價屋", success=True, cleaned_count=50)], db_path=db_file)
+        health = load_store_health(db_path=db_file)
+        assert health["原價屋"]["success"] is True
+        assert health["原價屋"]["count"] == 50
+
+        rows = [
+            clean_quote_record("2026-12-18", "原價屋", "華碩 TUF-RTX5080-O16G-GAMING 限搭機", 58990),
+            clean_quote_record("2026-12-19", "原價屋", "華碩 TUF-RTX5080-O16G-GAMING 顯示卡", 58990, "in_stock"),
+            clean_quote_record("2026-12-19", "PChome 24h", "ASUS TUF RTX 5080 OC 16G 顯示卡", 59990, "in_stock"),
+        ]
+        q_df = pd.DataFrame(rows)
+        b_df = pd.DataFrame([{"chip": "RTX 5080", "score": 32800.0, "vram_gb": 16, "msrp_twd": 35990}])
+        eval_df = evaluate_all_skus(q_df, b_df)
+        alerts = detect_market_alerts(q_df, eval_df)
+        assert any(a["event_type"] == "unbundled" for a in alerts)
+        assert "解除限搭機" in format_alerts_text(alerts, app_url="https://example.streamlit.app")
+
+        st_df = build_store_daily_series(q_df, "ASUS RTX 5080 TUF GAMING OC 16GB")
+        assert set(st_df["store"].unique()) == {"原價屋", "PChome 24h"}
+
+    def test_v3_value_score_fps_and_chip_floor_series(self):
+        rows = [
+            clean_quote_record("2026-12-18", "原價屋", "微星 RTX 5070 12G VENTUS 2X OC", 30990, "in_stock"),
+            clean_quote_record("2026-12-18", "欣亞數位", "技嘉 RTX 5070 12G WINDFORCE OC", 29500, "in_stock"),
+            clean_quote_record("2026-12-19", "原價屋", "微星 RTX 5070 12G VENTUS 2X OC", 29990, "in_stock"),
+            clean_quote_record("2026-12-19", "欣亞數位", "技嘉 RTX 5070 12G WINDFORCE OC", 28990, "in_stock"),
+        ]
+        q_df = pd.DataFrame(rows)
+        b_df = pd.DataFrame([{"chip": "RTX 5070", "score": 22500.0, "vram_gb": 12, "msrp_twd": 19990}])
+        ev = evaluate_all_skus(q_df, b_df)
+        best = ev.sort_values("value_score", ascending=False).iloc[0]
+        assert best["value_score"] == 100.0
+        assert best["ai_value_score"] == 100.0
+        assert int(best["fps_1440p"]) == 108
+        assert "12V-2x6" in best["power_connector"]
+
+        floor = build_chip_floor_series(q_df, "RTX 5070")
+        assert len(floor) == 2
+        assert list(floor["floor_price"]) == [29500, 28990]
+
+        # 驗證 GTA 6 預估幀率與 8GB vs 16GB 顯存差異
+        assert int(best["gta6_native_1440p"]) == 62
+        assert int(best["gta6_fg_1440p"]) == 102
+        assert best["gta6_upscaler"] == "DLSS 4"
+        from gpu_tracker.config import estimate_gta6_fps
+        g8 = estimate_gta6_fps("RTX 5060 Ti", 8)
+        g16 = estimate_gta6_fps("RTX 5060 Ti", 16)
+        assert g16["gta6_native_1440p"] > g8["gta6_native_1440p"]
+        assert "8GB" in g8["gta6_badge"]
+        assert estimate_gta6_fps("RX 9070 XT", 16)["gta6_upscaler"] == "FSR 4"

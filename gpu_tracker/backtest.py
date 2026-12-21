@@ -1,10 +1,14 @@
-"""歷史資料回測驗證模組（對應專題計畫書第四節）。
+"""歷史資料回測驗證模組（無前視偏差 Walk-Forward 回測＋事件去重複＋嚴格/未續漲雙口徑統計）。
 
 方法：
 採用 Walk-Forward（逐日向前滾動）回測：
-對於每一個可評估的歷史日期 t，僅使用日期 <= t 的歷史報價計算 PDR、CPP 與燈號（零前視偏差），
-再對照 t + horizon_days（預設 14 天）後的實際市場價格變化，檢驗「🟢 推薦入手」是否確實出現在相對低點，
-並提供不同 PDR 門檻（±3%、±5%、±7%）的敏感度比較表。
+對於每一個可評估的歷史日期 t，僅使用日期 <= t 的歷史報價計算 PDR、同級距（含 VRAM 分級）CPP 與燈號（零前視偏差），
+再對照 t + horizon_days（預設 14 天）後的實際市場價格變化，檢驗「🟢 推薦入手」與「🔴 建議緩買」的實證效果。
+
+統計口徑透明化：
+- 紅燈「實質回跌率」：嚴格計算 future_change_pct < 0（排除持平 0.00%）。
+- 紅燈「未再續漲率」：計算 future_change_pct <= 0（含持平，反映沒有買在起漲點）。
+- 同時輸出「去重複訊號事件數（Episodes）」與「全體隨機買進基準（Baseline）」，避免時間序列連續多日重複計數造成自相關偏誤。
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ from .config import (
     SIGNAL_META,
     SIGNAL_WAIT,
 )
-from .metrics import filter_valid_retail_quotes
+from .metrics import assign_peer_groups, filter_valid_retail_quotes
 
 
 def _prepare_daily_panel(
@@ -42,19 +46,20 @@ def _prepare_daily_panel(
         if pd.notna(row["score"]) and float(row["score"]) > 0
     }
 
-    # 計算每個 (sku_key, quote_dt) 的每日中位價、有效最低價（優先有現貨）與現貨旗標
     rows = []
     for (sku_key, qdt), grp in valid.groupby(["sku_key", "quote_dt"]):
         in_stock = grp[grp["stock_status"] == "in_stock"]
         has_in_stock = not in_stock.empty
         pool = in_stock if has_in_stock else grp
         chip = str(grp["chip"].iloc[0])
+        vram_val = grp["vram_gb"].dropna().iloc[0] if "vram_gb" in grp.columns and not grp["vram_gb"].dropna().empty else None
         score = bench_map.get(chip)
         today_min = int(pool["price_twd"].min())
         rows.append(
             {
                 "sku_key": sku_key,
                 "chip": chip,
+                "vram_gb": int(vram_val) if vram_val is not None else np.nan,
                 "quote_dt": qdt,
                 "daily_median": float(grp["price_twd"].median()),
                 "today_min": today_min,
@@ -65,6 +70,7 @@ def _prepare_daily_panel(
         )
 
     panel = pd.DataFrame(rows).sort_values(["sku_key", "quote_dt"]).reset_index(drop=True)
+    panel["peer_group"] = assign_peer_groups(panel)
 
     # 逐 SKU 計算嚴格向後（<= t）的 60 日滾動均價與有效天數
     ma_list = []
@@ -79,9 +85,23 @@ def _prepare_daily_panel(
     panel["valid_days_60d"] = pd.concat(cnt_list).sort_index()
     panel["pdr_pct"] = ((panel["daily_median"] - panel["ma60"]) / panel["ma60"]) * 100.0
 
-    # 計算每日「同一晶片級距」的 CPP 中位數（僅看當日市場）
-    panel["peer_cpp_median"] = panel.groupby(["quote_dt", "chip"])["cpp"].transform("median")
+    # 計算每日「同級距（含 VRAM 分級）」的 CPP 中位數（僅看當日市場）
+    panel["peer_cpp_median"] = panel.groupby(["quote_dt", "peer_group"])["cpp"].transform("median")
     return panel
+
+
+def _count_signal_episodes(bt_df: pd.DataFrame, target_signal: str) -> int:
+    """將同一 SKU 連續多日觸發相同燈號合併為 1 次獨立波段事件（降低時間序列自相關高估）。"""
+    if bt_df.empty:
+        return 0
+    episodes = 0
+    for _, grp in bt_df.sort_values(["sku_key", "eval_date"]).groupby("sku_key"):
+        prev = None
+        for sig in grp["signal"]:
+            if sig == target_signal and prev != target_signal:
+                episodes += 1
+            prev = sig
+    return episodes
 
 
 def run_walk_forward_backtest(
@@ -153,6 +173,7 @@ def run_walk_forward_backtest(
                 "eval_date": pd.Timestamp(qdt).strftime("%Y-%m-%d"),
                 "sku_key": row["sku_key"],
                 "chip": row["chip"],
+                "peer_group": row["peer_group"],
                 "signal": sig,
                 "signal_label": f"{SIGNAL_META[sig]['emoji']} {sig}",
                 "entry_price": round(entry_price, 1),
@@ -172,19 +193,28 @@ def run_walk_forward_backtest(
     hold_rows = bt_df[bt_df["signal"] == SIGNAL_HOLD]
     wait_rows = bt_df[bt_df["signal"] == SIGNAL_WAIT]
 
+    wait_strict_drop = round(float((wait_rows["future_change_pct"] < 0).mean() * 100), 1) if len(wait_rows) else None
+    wait_non_rise = round(float((wait_rows["future_change_pct"] <= 0).mean() * 100), 1) if len(wait_rows) else None
+
     summary = {
         "horizon_days": horizon_days,
         "buy_threshold_pct": buy_threshold_pct,
         "wait_threshold_pct": wait_threshold_pct,
         "total_evaluated": int(len(bt_df)),
         "buy_count": int(len(buy_rows)),
+        "buy_episodes": _count_signal_episodes(bt_df, SIGNAL_BUY),
         "hold_count": int(len(hold_rows)),
         "wait_count": int(len(wait_rows)),
+        "wait_episodes": _count_signal_episodes(bt_df, SIGNAL_WAIT),
+        "baseline_avg_future_change_pct": round(float(bt_df["future_change_pct"].mean()), 2),
         "buy_hit_rate_pct": round(float(buy_rows["hit_relative_low"].mean() * 100), 1) if len(buy_rows) else None,
         "buy_avg_future_change_pct": round(float(buy_rows["future_change_pct"].mean()), 2) if len(buy_rows) else None,
         "hold_avg_future_change_pct": round(float(hold_rows["future_change_pct"].mean()), 2) if len(hold_rows) else None,
         "wait_avg_future_change_pct": round(float(wait_rows["future_change_pct"].mean()), 2) if len(wait_rows) else None,
-        "wait_drop_rate_pct": round(float((wait_rows["future_change_pct"] <= 0).mean() * 100), 1) if len(wait_rows) else None,
+        # 嚴格下跌率 (< 0%，排除持平) 作為主要回跌率；並同步保留未再續漲率 (<= 0%，含持平)
+        "wait_drop_rate_pct": wait_strict_drop,
+        "wait_strict_drop_rate_pct": wait_strict_drop,
+        "wait_non_rise_rate_pct": wait_non_rise,
     }
     return bt_df, summary
 
@@ -209,12 +239,13 @@ def run_threshold_sensitivity(
             {
                 "PDR 門檻": f"±{th:.0f}%",
                 "總評估次數": summ.get("total_evaluated", 0),
-                "🟢 綠燈次數": summ.get("buy_count", 0),
+                "🟢 綠燈次數 (獨立事件)": f"{summ.get('buy_count', 0)} ({summ.get('buy_episodes', 0)})",
                 "綠燈低點命中率 (%)": summ.get("buy_hit_rate_pct"),
-                f"綠燈後 {horizon_days} 日平均漲跌 (%)": summ.get("buy_avg_future_change_pct"),
-                "🔴 紅燈次數": summ.get("wait_count", 0),
-                "紅燈後續回跌率 (%)": summ.get("wait_drop_rate_pct"),
-                f"紅燈後 {horizon_days} 日平均漲跌 (%)": summ.get("wait_avg_future_change_pct"),
+                f"綠燈後 {horizon_days} 日均變 (%)": summ.get("buy_avg_future_change_pct"),
+                "🔴 紅燈次數 (獨立事件)": f"{summ.get('wait_count', 0)} ({summ.get('wait_episodes', 0)})",
+                "紅燈實質下跌率 (<0%)": summ.get("wait_strict_drop_rate_pct"),
+                "紅燈未再續漲率 (<=0%)": summ.get("wait_non_rise_rate_pct"),
+                f"紅燈後 {horizon_days} 日均變 (%)": summ.get("wait_avg_future_change_pct"),
             }
         )
     return pd.DataFrame(rows)

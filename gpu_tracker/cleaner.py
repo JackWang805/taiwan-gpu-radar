@@ -1,8 +1,8 @@
-"""資料清洗與歸一化模組（對應專題計畫書第二節）。
+"""資料清洗與歸一化模組（支援 NVIDIA RTX 50 + AMD RX 9000 跨陣營與硬體規格自動萃取）。
 
 核心職責：
-1. 統一各通路品名格式，嚴格切分核心晶片（避免 RTX 5060 Ti 混入 RTX 5060 等）。
-2. 提取品牌、散熱器系列與 VRAM，產生嚴格一致的 SKU 識別鍵（sku_key）。
+1. 統一各通路品名格式，嚴格切分核心晶片（支援 RTX 5060～5090 與 RX 9060～9070，避免 Ti/SUPER/XT/GRE 混淆）。
+2. 提取品牌、散熱器系列、VRAM、卡長 (cm)、散熱型態與保固年限，產生嚴格一致的 SKU 識別鍵（sku_key）。
 3. 分離「單卡零售價」與「限組裝搭機價、福利品、二手品」。
 4. 遇到異常高低價時加上異常稽核標記與原因，保留原始網址供人工回查，不直接盲目刪除。
 """
@@ -27,6 +27,13 @@ BRAND_PATTERNS: list[tuple[str, str]] = [
     (r"(?:GAINWARD)|耕宇", "GAINWARD"),
     (r"(?:COLORFUL)|七彩虹", "COLORFUL"),
     (r"(?:LEADTEK|WinFast)|麗臺", "LEADTEK"),
+    # AMD 陣營主要板卡廠
+    (r"(?:SAPPHIRE)|藍寶石", "SAPPHIRE"),
+    (r"(?:POWERCOLOR)|撼訊", "POWERCOLOR"),
+    (r"(?:ASROCK)|華擎", "ASROCK"),
+    (r"(?:XFX)|訊景", "XFX"),
+    (r"(?:ACER|PREDATOR)|宏碁", "ACER"),
+    (r"(?:VASTARMOR)|瀚鎧", "VASTARMOR"),
 ]
 
 # 台灣通路標題省略品牌時，可由獨家散熱系列名稱精準反推板卡廠
@@ -51,6 +58,7 @@ SERIES_TO_BRAND: dict[str, str] = {
     "AORUS XTREME WATERFORCE": "GIGABYTE",
     "AORUS MASTER": "GIGABYTE",
     "AORUS ELITE": "GIGABYTE",
+    "AORUS INFINITY": "GIGABYTE",
     "AERO": "GIGABYTE",
     "EAGLE": "GIGABYTE",
     "WINDFORCE": "GIGABYTE",
@@ -65,10 +73,27 @@ SERIES_TO_BRAND: dict[str, str] = {
     "TWIN X2": "INNO3D",
     "X3": "INNO3D",
     "HURRICANE": "LEADTEK",
-    "AORUS INFINITY": "GIGABYTE",
+    # AMD 陣營獨家系列反推
+    "NITRO+": "SAPPHIRE",
+    "PURE": "SAPPHIRE",
+    "PULSE": "SAPPHIRE",
+    "RED DEVIL": "POWERCOLOR",
+    "HELLHOUND": "POWERCOLOR",
+    "REAPER": "POWERCOLOR",
+    "FIGHTER": "POWERCOLOR",
+    "TAICHI": "ASROCK",
+    "STEEL LEGEND": "ASROCK",
+    "CHALLENGER": "ASROCK",
+    "PHANTOM GAMING": "ASROCK",
+    "MERC": "XFX",
+    "QUICKSILVER": "XFX",
+    "SWIFT": "XFX",
+    "PREDATOR BIFROST": "ACER",
+    "SUPER ALLOY": "VASTARMOR",
+    "ALLOY": "VASTARMOR",
 }
 
-# 常見板卡廠系列名稱（長名稱與品牌專用型號放前面優先比對；泛用 GAMING 放後面避免誤搶 ZOTAC Twin Edge / SOLO）
+# 常見板卡廠系列名稱（長名稱與品牌專用型號放前面優先比對；泛用 GAMING 放後面）
 SERIES_PATTERNS: list[tuple[str, str]] = [
     (r"ROG[\s\-_]*ASTRAL[\s\-_]*LC", "ROG ASTRAL LC"),
     (r"ROG[\s\-_]*ASTRAL", "ROG ASTRAL"),
@@ -109,6 +134,24 @@ SERIES_PATTERNS: list[tuple[str, str]] = [
     (r"GAMEROCK", "GAMEROCK"),
     (r"GAMINGPRO", "GAMINGPRO"),
     (r"INFINITY[\s\-_]*3|INFINITY[\s\-_]*2", "INFINITY"),
+    # AMD 專屬系列
+    (r"NITRO\s*\+|氮動", "NITRO+"),
+    (r"\bPURE\b|極地", "PURE"),
+    (r"\bPULSE\b|脈動", "PULSE"),
+    (r"RED[\s\-_]*DEVIL|紅魔", "RED DEVIL"),
+    (r"HELLHOUND|暗黑犬|雪白犬", "HELLHOUND"),
+    (r"\bREAPER\b|死神", "REAPER"),
+    (r"\bFIGHTER\b|競技", "FIGHTER"),
+    (r"\bTAICHI\b|太極", "TAICHI"),
+    (r"STEEL[\s\-_]*LEGEND|鋼鐵傳奇", "STEEL LEGEND"),
+    (r"\bCHALLENGER\b|挑戰者", "CHALLENGER"),
+    (r"PHANTOM[\s\-_]*GAMING", "PHANTOM GAMING"),
+    (r"\bMERC\b", "MERC"),
+    (r"\bQUICKSILVER\b", "QUICKSILVER"),
+    (r"\bSWIFT\b", "SWIFT"),
+    (r"PREDATOR[\s\-_]*BIFROST|BIFROST", "PREDATOR BIFROST"),
+    (r"SUPER[\s\-_]*ALLOY|超合金", "SUPER ALLOY"),
+    (r"\bALLOY\b|合金", "ALLOY"),
     (r"GAMING[\s\-_]*OC|\bGAMING\b", "GAMING"),
 ]
 
@@ -134,45 +177,75 @@ OUT_OF_STOCK_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-# 嚴格晶片正規表達式：必須包含 RTX（避免 AMD RX 卡價格如 $15090 誤匹配 5090）並明確捕捉 Ti / SUPER / D 後綴
-CHIP_REGEX = re.compile(
+# 嚴格晶片正規表達式：
+# - NVIDIA: RTX 5060/5070/5080/5090 (+ Ti SUPER / Ti / SUPER / D)
+# - AMD: RX 9060/9070 (+ XT / GRE / XTX)
+NVIDIA_CHIP_REGEX = re.compile(
     r"(?<![A-Za-z0-9])RTX[\s\-_]*(5060|5070|5080|5090)(?:[\s\-_]*(Ti\s*SUPER|Ti|SUPER|D))?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+AMD_CHIP_REGEX = re.compile(
+    r"(?<![A-Za-z0-9])RX[\s\-_]*(9060|9070)(?:[\s\-_]*(XTX|XT|GRE))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
 VRAM_REGEX = re.compile(r"(?<![A-Za-z0-9])(8|12|16|24|32)\s*(?:GB|GD|G)(?![A-Za-z0-9])", re.IGNORECASE)
+
+# 硬體裝機規格萃取（卡長 cm / mm、散熱風扇、保固年限、白色外觀）
+LENGTH_CM_REGEX = re.compile(r"(\d{2}(?:\.\d{1,2})?)\s*cm", re.IGNORECASE)
+LENGTH_MM_REGEX = re.compile(r"(\d{3})\s*mm", re.IGNORECASE)
+WARRANTY_ZH_MAP = {"三": 3, "四": 4, "五": 5, "六": 6, "3": 3, "4": 4, "5": 5, "6": 6}
+WARRANTY_REGEX = re.compile(
+    r"(?:註|註冊|保固|延長|登錄)?\s*([三四五六3456])\s*年(?:保|保固)?",
+    re.IGNORECASE,
+)
+WHITE_CARD_REGEX = re.compile(
+    r"白色|白化|雪白|極地|\bWHITE\b|\bICE\b|\bAERO\b|\bSNOW\b|STEEL[\s\-_]*LEGEND|\bPURE\b",
+    re.IGNORECASE,
+)
 
 
 def is_standalone_gpu_product(title: str) -> bool:
     """判斷商品標題是否為獨立顯示卡（過濾筆電、整機與水冷頭等配件）。"""
     if not title or NON_GPU_KEYWORDS.search(title):
         return False
-    return bool(CHIP_REGEX.search(title))
+    return bool(NVIDIA_CHIP_REGEX.search(title) or AMD_CHIP_REGEX.search(title))
 
 
 def extract_chip(title: str) -> Optional[str]:
-    """嚴格提取 GPU 晶片名稱。
+    """嚴格提取 GPU 晶片名稱（支援 NVIDIA RTX 50 系列與 AMD RX 9000 系列）。
 
     範例：
     - '華碩 PRIME-RTX5060-O8G' -> 'RTX 5060'
-    - '微星 RTX 5060 Ti 16G VENTUS 2X' -> 'RTX 5060 Ti'（不會誤歸為 RTX 5060）
-    - '技嘉 RTX5090D GAMING OC 32G' -> 'RTX 5090D'（不會誤歸為 RTX 5090）
+    - '微星 RTX 5060 Ti 16G VENTUS 2X' -> 'RTX 5060 Ti'
+    - '技嘉 RTX5090D GAMING OC 32G' -> 'RTX 5090D'
+    - '藍寶石 PULSE RX 9070 XT 16G' -> 'RX 9070 XT'
     """
-    match = CHIP_REGEX.search(title)
-    if not match:
-        return None
-    base = match.group(1)
-    suffix = match.group(2)
-    if suffix:
-        norm_suffix = re.sub(r"\s+", " ", suffix.strip()).upper()
-        if norm_suffix == "TI":
-            return f"RTX {base} Ti"
-        if norm_suffix == "TI SUPER":
-            return f"RTX {base} Ti SUPER"
-        if norm_suffix == "D":
-            return f"RTX {base}D"
-        return f"RTX {base} {norm_suffix}"
-    return f"RTX {base}"
+    m_nv = NVIDIA_CHIP_REGEX.search(title)
+    if m_nv:
+        base = m_nv.group(1)
+        suffix = m_nv.group(2)
+        if suffix:
+            norm_suffix = re.sub(r"\s+", " ", suffix.strip()).upper()
+            if norm_suffix == "TI":
+                return f"RTX {base} Ti"
+            if norm_suffix == "TI SUPER":
+                return f"RTX {base} Ti SUPER"
+            if norm_suffix == "D":
+                return f"RTX {base}D"
+            return f"RTX {base} {norm_suffix}"
+        return f"RTX {base}"
+
+    m_amd = AMD_CHIP_REGEX.search(title)
+    if m_amd:
+        base = m_amd.group(1)
+        suffix = m_amd.group(2)
+        if suffix:
+            norm_suffix = suffix.strip().upper()
+            return f"RX {base} {norm_suffix}"
+        return f"RX {base}"
+
+    return None
 
 
 def extract_brand(title: str, series: str = "") -> str:
@@ -214,6 +287,54 @@ def extract_vram_gb(title: str, chip: Optional[str]) -> Optional[int]:
     return None
 
 
+def extract_card_length_cm(title: str) -> Optional[float]:
+    """從商品標題萃取顯示卡長度（公分），合理區間 14.0 ~ 42.0 cm。"""
+    if not title:
+        return None
+    m_cm = LENGTH_CM_REGEX.search(title)
+    if m_cm:
+        val = float(m_cm.group(1))
+        if 14.0 <= val <= 42.0:
+            return round(val, 1)
+    m_mm = LENGTH_MM_REGEX.search(title)
+    if m_mm:
+        val_cm = float(m_mm.group(1)) / 10.0
+        if 14.0 <= val_cm <= 42.0:
+            return round(val_cm, 1)
+    return None
+
+
+def extract_cooling_type(title: str) -> str:
+    """萃取散熱器型態：水冷 / 三風扇 / 雙風扇 / 單風扇（無資訊則回傳空字串）。"""
+    if not title:
+        return ""
+    if re.search(r"水冷|LIQUID|WATERFORCE|\bLC\b|AIO", title, re.IGNORECASE):
+        return "水冷"
+    if re.search(r"三風扇|3風扇|TRIPLE[\s\-]*FAN|\b3X\b|TRIO", title, re.IGNORECASE):
+        return "三風扇"
+    if re.search(r"雙風扇|2風扇|DUAL[\s\-]*FAN|\b2X\b|TWIN[\s\-]*(?:EDGE|X2)", title, re.IGNORECASE):
+        return "雙風扇"
+    if re.search(r"單風扇|1風扇|\bSOLO\b|SINGLE[\s\-]*FAN|ITX", title, re.IGNORECASE):
+        return "單風扇"
+    return ""
+
+
+def extract_warranty_years(title: str) -> Optional[int]:
+    """萃取通路標註之最高保固年限（例如「註五年」「四年保」-> 5 / 4）。"""
+    if not title:
+        return None
+    matches = WARRANTY_REGEX.findall(title)
+    if not matches:
+        return None
+    years = [WARRANTY_ZH_MAP[m] for m in matches if m in WARRANTY_ZH_MAP]
+    return max(years) if years else None
+
+
+def is_white_edition(title: str) -> bool:
+    """判斷是否為白色系外觀顯卡。"""
+    return bool(title and WHITE_CARD_REGEX.search(title))
+
+
 def classify_sale_type(title: str) -> str:
     if USED_KEYWORDS.search(title):
         return "used"
@@ -227,10 +348,12 @@ def classify_sale_type(title: str) -> str:
 def classify_stock_status(title: str, sale_type: str, explicit_stock: Optional[str] = None) -> str:
     if sale_type == "bundle_only":
         return "bundle_only"
-    if explicit_stock in ("in_stock", "out_of_stock", "bundle_only"):
+    if explicit_stock in ("out_of_stock", "bundle_only"):
         return explicit_stock
     if OUT_OF_STOCK_KEYWORDS.search(title):
         return "out_of_stock"
+    if explicit_stock == "in_stock":
+        return "in_stock"
     return "in_stock"
 
 
@@ -264,6 +387,7 @@ def clean_quote_record(
     source_url: str = "",
     data_source: str = "live",
     target_chips_only: bool = True,
+    image_url: str = "",
 ) -> Optional[dict]:
     """將單筆原始報價清洗並歸一化為標準字典；若非目標顯卡則回傳 None。"""
     if not is_standalone_gpu_product(raw_title):
@@ -285,6 +409,9 @@ def clean_quote_record(
     norm_stock = classify_stock_status(raw_title, sale_type, stock_status)
     sku_key = build_sku_key(brand, chip, series, vram_gb)
     anomaly_flag, anomaly_reason = detect_price_anomaly(chip, int(price_twd), sale_type)
+    length_cm = extract_card_length_cm(gpu_title)
+    cooling_type = extract_cooling_type(gpu_title)
+    warranty_years = extract_warranty_years(gpu_title)
 
     return {
         "quote_date": quote_date,
@@ -301,5 +428,9 @@ def clean_quote_record(
         "anomaly_flag": anomaly_flag,
         "anomaly_reason": anomaly_reason,
         "source_url": source_url,
+        "image_url": image_url or "",
+        "length_cm": length_cm,
+        "cooling_type": cooling_type,
+        "warranty_years": warranty_years,
         "data_source": data_source,
     }

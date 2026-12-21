@@ -1,26 +1,34 @@
-# 顯示卡歷史價格走勢與採購時機量化分析系統
+# 顯卡買手雷達｜台灣顯卡歷史價格走勢與採購時機量化分析系統（v2.0 產品版）
 
-本專題對應《顯示卡歷史價格走勢與採購時機量化分析——以台灣零售通路公開報價為例》，鎖定 **RTX 5060 ～ RTX 5090 全系列（含 Ti 與 Ti SUPER 細分型號）**，整合台灣零售通路爬蟲、資料清洗與 SKU 歸一化、PDR / CPP 量化指標、Walk-Forward 歷史回測與 Streamlit + Plotly 互動查詢介面。
+鎖定 **NVIDIA RTX 5060 ～ RTX 5090（含 Ti / Ti SUPER）與 AMD Radeon RX 9060 XT / RX 9070 / RX 9070 GRE / RX 9070 XT**，整合台灣三大零售通路（原價屋 Coolpc、欣亞數位、PChome 24h）公開報價與原價屋時光機歷史資料，提供買點評估燈號、依 VRAM 分級之 CP 值／本地 AI 顯存成本排行、機殼卡長與散熱篩選、三通路分線走勢圖、誠實雙口徑 Walk-Forward 回測與 Discord／Telegram 降價解禁推播。
+
+## v2.0 產品化核心特色
+
+- **跨陣營＋雙用途視角**：同時支援 NVIDIA RTX 50 與 AMD RX 9000；可切換「🎮 遊戲性價比（3DMark 跑分，且依 8GB/16GB VRAM 獨立分級）」與「🤖 本地 AI 算力（每 GB 顯存成本）」。
+- **硬體裝機相容性與刷卡回饋試算**：自動從通路標題萃取卡長（cm）、三風扇／雙風扇／水冷、保固年限、白色外觀與建議電源瓦數，並支援 PChome 刷卡回饋／折價券實付到手價折算。
+- **互動體驗與社群分享**：首頁推薦卡／史低雷達一鍵點擊跳轉單卡走勢、商品實圖縮圖、⭐ 我的比較清單（Watchlist）、三通路分線比價走勢圖，以及一鍵複製「PTT／LINE／Discord 問單比價小卡」。
+- **安全唯讀前台＋24/7 無人值守排程**：公開部署預設採唯讀模式（防訪客誤傳 CSV 污染資料庫或狂按抓價導致 IP 封鎖，開啟 XSRF 防護）；透過 `.github/workflows/daily_scrape.yml` 每日早晚自動抓價寫回資料庫並觸發 **🔓 解除限搭機／💎 新創史低／📉 大幅降價** 自動推播。
 
 ## 專案架構
 
-- `gpu_tracker/config.py`：目標晶片、3DMark Time Spy 基準跑分、合理價位邊界與燈號設定
-- `gpu_tracker/db.py`：SQLite 資料庫管理與查詢介面
-- `gpu_tracker/cleaner.py`：品名歸一化、Regex 嚴格切分晶片（避免 5060 Ti / 5070 Ti / 5090D 混入）、限組裝／福利品／二手品分離與異常高低價稽核標記
-- `gpu_tracker/scrapers.py`：原價屋 Coolpc、PChome 24h、欣亞數位公開報價擷取，以及比價網歷史 CSV 匯入
-- `gpu_tracker/metrics.py`：統一中位數口徑之 PDR 計算、同晶片級距 CPP 中位數比較與四色採購燈號（含缺貨與資料不足規則）
-- `gpu_tracker/backtest.py`：零前視偏差 Walk-Forward 歷史回測與門檻敏感度驗證
-- `gpu_tracker/seed_data.py`：90 天寫實模擬歷史報價生成器（供原型展示與回測驗證）
-- `run_daily.py`：每日排程爬蟲與批次更新指令工具
-- `app.py`：Streamlit + Plotly 互動式網頁查詢系統
-- `tests/test_system.py`：自動化單元與整合測試
+- `gpu_tracker/config.py`：NVIDIA + AMD 目標晶片、3DMark Time Spy 跑分、建議電源與合理價位邊界
+- `gpu_tracker/db.py`：SQLite 資料庫管理、自動欄位遷移與通路健康狀態存取
+- `gpu_tracker/cleaner.py`：跨陣營品名歸一化、卡長／散熱／保固／白色外觀萃取、搭機／福利品／二手分離與異常價稽核
+- `gpu_tracker/scrapers.py`：原價屋、PChome 24h（含商品縮圖）、欣亞數位（含商品縮圖）並行爬蟲與 `pc.stonks.tw` 歷史回補
+- `gpu_tracker/metrics.py`：統一中位數 PDR、VRAM 分級 CPP、AI 顯存成本、三通路分線序列與高價值市場事件偵測
+- `gpu_tracker/backtest.py`：零前視偏差 Walk-Forward 回測（實質下跌率 `<0%` vs 未再續漲率 `<=0%`、去重複波段事件數與隨機基準）
+- `gpu_tracker/notifier.py`：Discord Webhook 卡片與 Telegram Bot 主動推播引擎
+- `run_daily.py`：每日抓價、歷史補齊與事件推播 CLI 工具
+- `.github/workflows/daily_scrape.yml`：GitHub Actions 每日定時自動抓價、資料庫持久化與推播排程
+- `app.py`：Streamlit + Plotly 正式產品版互動網頁介面
+- `tests/test_system.py`：自動化單元與整合測試套件
 
 ## 快速啟動
 
-### 方式一：雙擊啟動（Windows 最簡單）
-- 雙擊 **`啟動系統.bat`** 即可在本機開啟互動式網頁介面。
-- 雙擊 **`開啟公開分享網址.bat`** 可同時啟動網站與 Cloudflare Tunnel，產生 `https://xxxx.trycloudflare.com` 公開網址直接傳給朋友觀看（本機開機期間有效）。
-- 雙擊 **`每日自動抓價.bat`**（或設定至 Windows 工作排程器）即可自動執行三大通路每日抓價並記錄於 `data/daily_scrape.log`。
+### 方式一：Windows 一鍵啟動（本機自動解鎖管理權限）
+- 雙擊 **`啟動系統.bat`**：開啟本機互動網頁（自動設定 `GPU_RADAR_LOCAL_ADMIN=1`，可直接於側邊欄觸發即時抓價與 CSV 匯入）。
+- 雙擊 **`開啟公開分享網址.bat`**：同時啟動本機網站與 Cloudflare Tunnel 臨時公開網址。
+- 雙擊 **`每日自動抓價.bat`**：執行三大通路每日抓價並記錄於 `data/daily_scrape.log`。
 
 ### 方式二：終端機指令
 ```powershell
@@ -30,12 +38,12 @@
 # 2. 執行自動化測試
 pytest -v
 
-# 3. 執行三大通路即時爬蟲（或加上 --stonks 同步原價屋時光機歷史）
-python run_daily.py --live
+# 3. 補齊近 120 天原價屋歷史（含 AMD RX 9000）＋今日三大通路即時抓價＋預覽推播
+python run_daily.py --stonks --days 120 --live --notify --dry-run
 
 # 4. 啟動 Streamlit 互動查詢網頁
-streamlit run app.py
+$env:GPU_RADAR_LOCAL_ADMIN="1"; streamlit run app.py
 ```
 
-## 免費 24 小時公開部署（GitHub + Streamlit Community Cloud）
-專案已於 `.gitignore` 保留 `data/gpu_prices.db`（預載 120 天真實歷史）。只要將專案上傳至 GitHub，再至 [share.streamlit.io](https://share.streamlit.io) 指定 `app.py` 即可免費產生永久公開網址（關電腦朋友也能 24 小時瀏覽），詳細步驟請見 [雲端永久部署教學.md](雲端永久部署教學.md)。
+## 24 小時免費雲端永久部署與自動推播
+詳細設定步驟（含 GitHub Actions 每日自動更新、Streamlit Cloud `ADMIN_PASSWORD` / `PUBLIC_APP_URL` 與 Discord / Telegram 推播 Secrets 設定）請見 [雲端永久部署教學.md](雲端永久部署教學.md)。

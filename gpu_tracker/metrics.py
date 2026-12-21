@@ -1,12 +1,13 @@
-"""量化指標計算引擎。
+"""量化指標計算引擎（支援 NVIDIA + AMD 跨陣營、VRAM 分級 CPP、AI 顯存成本、硬體規格彙整與降價/解禁事件偵測）。
 
 核心邏輯：
 1. PDR (%) = [(當日有效中位價 - 過去 60 日均價) / 過去 60 日均價] * 100%
    - 每日先取各通路有效單卡報價的中位數，確保分子分母口徑完全一致。
-   - 60 日內有效紀錄未滿 45 天 -> ⚪ 資料不足。
+   - 60 日內有效紀錄未滿 45 天 -> ⚪ 資料不足（但資料庫已累積 >= 45 天時會以最近 60 個交易日回補）。
 2. CPP (元/分) = 目前通路有效最低價 (NT$) / 3DMark Time Spy 圖形項目跑分
-   - 同級比較基準：同一 GPU 晶片級距（如所有 RTX 5070 市售型號）之 CPP 中位數與同級排名。
-3. 綜合採購建議燈號：🟢 推薦入手 / 🟡 中立觀望（含缺貨與僅限組裝處理） / 🔴 建議緩買 / ⚪ 資料不足。
+   - 同級比較基準：以 `peer_group` 分組（同晶片若存在多種 VRAM 如 5060 Ti 8GB vs 16GB，自動切分為獨立同級距），避免高容量顯存版本被低容量版本拉低基準而永遠無法亮綠燈。
+3. AI 顯存成本 (NT$/GB) = 目前通路有效最低價 (NT$) / VRAM (GB)，供本地端 AI / LLM 玩家評估。
+4. 綜合採購建議燈號：🟢 推薦入手 / 🟡 中立觀望（含缺貨與僅限組裝處理） / 🔴 建議緩買 / ⚪ 資料不足。
 """
 
 from __future__ import annotations
@@ -17,16 +18,27 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .cleaner import (
+    extract_card_length_cm,
+    extract_cooling_type,
+    extract_warranty_years,
+    is_white_edition,
+)
 from .config import (
+    CHIP_CONSUMER_SPECS,
+    CHIP_VENDOR,
     DEFAULT_BUY_THRESHOLD_PCT,
     DEFAULT_PDR_WINDOW_DAYS,
     DEFAULT_WAIT_THRESHOLD_PCT,
     MIN_VALID_DAYS_FOR_SIGNAL,
+    RECOMMENDED_PSU_W,
     SIGNAL_BUY,
     SIGNAL_HOLD,
     SIGNAL_INSUFFICIENT,
     SIGNAL_META,
     SIGNAL_WAIT,
+    TARGET_CHIPS,
+    estimate_gta6_fps,
 )
 
 BRAND_ZH_MAP = {
@@ -41,6 +53,12 @@ BRAND_ZH_MAP = {
     "GAINWARD": "耕宇 GAINWARD",
     "COLORFUL": "七彩虹 COLORFUL",
     "LEADTEK": "麗臺 LEADTEK",
+    "SAPPHIRE": "藍寶石 SAPPHIRE",
+    "POWERCOLOR": "撼訊 PowerColor",
+    "ASROCK": "華擎 ASRock",
+    "XFX": "訊景 XFX",
+    "ACER": "宏碁 Acer",
+    "VASTARMOR": "瀚鎧 VASTARMOR",
     "OTHER": "其他品牌",
 }
 
@@ -56,6 +74,80 @@ def format_friendly_sku_name(brand: str, chip: str, series: str, vram_gb: Option
         series_zh = series
     vram_str = f" ({int(vram_gb)}GB)" if vram_gb else ""
     return f"{brand_zh}｜{chip} {series_zh}{vram_str}"
+
+
+def assign_peer_groups(df: pd.DataFrame) -> pd.Series:
+    """為每列分配 CPP 同級距分組：若同一晶片有多種 VRAM 版本（如 5060 Ti 8GB vs 16GB），自動依 VRAM 切分。"""
+    if df.empty:
+        return pd.Series(dtype=str)
+    vram_counts = df.dropna(subset=["vram_gb"]).groupby("chip")["vram_gb"].nunique().to_dict()
+
+    def _mk(row) -> str:
+        chip = str(row["chip"])
+        vram = row["vram_gb"]
+        if vram_counts.get(chip, 0) > 1 and pd.notna(vram):
+            return f"{chip} ({int(vram)}GB)"
+        return chip
+
+    return df.apply(_mk, axis=1)
+
+
+def _first_non_empty(series: pd.Series) -> str:
+    if series is None or series.empty:
+        return ""
+    for val in series:
+        s = str(val or "").strip()
+        if s and s.lower() != "nan":
+            return s
+    return ""
+
+
+def _resolve_sku_specs(grp: pd.DataFrame) -> dict:
+    """從該 SKU 的所有報價列（優先較新日期與具規格欄位者）彙整商品圖、卡長、散熱型態、保固與白色標籤。"""
+    ordered = grp.sort_values("quote_date", ascending=False)
+    titles = ordered["raw_title"].astype(str).tolist()
+
+    image_url = _first_non_empty(ordered["image_url"]) if "image_url" in ordered.columns else ""
+
+    length_cm: Optional[float] = None
+    if "length_cm" in ordered.columns:
+        valid_len = ordered["length_cm"].dropna()
+        if not valid_len.empty:
+            length_cm = round(float(valid_len.iloc[0]), 1)
+    if length_cm is None:
+        for t in titles:
+            parsed = extract_card_length_cm(t)
+            if parsed is not None:
+                length_cm = parsed
+                break
+
+    cooling_type = _first_non_empty(ordered["cooling_type"]) if "cooling_type" in ordered.columns else ""
+    if not cooling_type:
+        for t in titles:
+            parsed = extract_cooling_type(t)
+            if parsed:
+                cooling_type = parsed
+                break
+
+    warranty_years: Optional[int] = None
+    if "warranty_years" in ordered.columns:
+        valid_w = ordered["warranty_years"].dropna()
+        if not valid_w.empty:
+            warranty_years = int(valid_w.max())
+    if warranty_years is None:
+        w_vals = [w for t in titles if (w := extract_warranty_years(t)) is not None]
+        if w_vals:
+            warranty_years = max(w_vals)
+
+    is_white = any(is_white_edition(t) for t in titles)
+
+    return {
+        "image_url": image_url,
+        "length_cm": length_cm,
+        "cooling_type": cooling_type,
+        "warranty_years": warranty_years,
+        "is_white": is_white,
+    }
 
 
 @dataclass
@@ -136,6 +228,59 @@ def build_daily_sku_series(
     return grouped.drop(columns=["quote_dt"])
 
 
+def build_store_daily_series(quotes_df: pd.DataFrame, sku_key: str) -> pd.DataFrame:
+    """為單一 SKU 建立各通路（原價屋 / 欣亞數位 / PChome 24h）獨立逐日最低報價序列，供分線比價圖使用。"""
+    valid = filter_valid_retail_quotes(quotes_df)
+    sub = valid[valid["sku_key"] == sku_key].copy()
+    if sub.empty:
+        return pd.DataFrame(columns=["quote_date", "store", "price_twd"])
+    grouped = (
+        sub.groupby(["quote_date", "store"], as_index=False)
+        .agg(price_twd=("price_twd", "min"))
+        .sort_values(["store", "quote_date"])
+        .reset_index(drop=True)
+    )
+    return grouped
+
+
+def build_chip_floor_series(
+    quotes_df: pd.DataFrame,
+    chip: str,
+    vram_gb: Optional[int] = None,
+) -> pd.DataFrame:
+    """建立「同晶片（可指定 VRAM）不限品牌每日最低單卡入手門檻線」（類 PCPartPicker Parametric Floor）。"""
+    valid = filter_valid_retail_quotes(quotes_df)
+    if valid.empty:
+        return pd.DataFrame(columns=["quote_date", "floor_price", "median_price", "cheapest_sku", "cheapest_store"])
+    sub = valid[valid["chip"] == chip].copy()
+    if vram_gb is not None:
+        sub = sub[sub["vram_gb"] == int(vram_gb)]
+    if sub.empty:
+        return pd.DataFrame(columns=["quote_date", "floor_price", "median_price", "cheapest_sku", "cheapest_store"])
+
+    # 優先看有現貨，若當日全無標示現貨則退回全部有效單卡
+    rows = []
+    for qdate, grp in sub.groupby("quote_date"):
+        in_stock = grp[grp["stock_status"] == "in_stock"]
+        pool = in_stock if not in_stock.empty else grp
+        best = pool.loc[pool["price_twd"].idxmin()]
+        rows.append(
+            {
+                "quote_date": str(qdate),
+                "floor_price": int(best["price_twd"]),
+                "median_price": round(float(pool["price_twd"].median()), 0),
+                "cheapest_sku": format_friendly_sku_name(
+                    str(best["brand"]),
+                    str(best["chip"]),
+                    str(best["series"]),
+                    int(best["vram_gb"]) if pd.notna(best["vram_gb"]) else None,
+                ),
+                "cheapest_store": str(best["store"]),
+            }
+        )
+    return pd.DataFrame(rows).sort_values("quote_date").reset_index(drop=True)
+
+
 def evaluate_all_skus(
     quotes_df: pd.DataFrame,
     benchmarks_df: pd.DataFrame,
@@ -144,8 +289,9 @@ def evaluate_all_skus(
     min_valid_days: int = MIN_VALID_DAYS_FOR_SIGNAL,
     buy_threshold_pct: float = DEFAULT_BUY_THRESHOLD_PCT,
     wait_threshold_pct: float = DEFAULT_WAIT_THRESHOLD_PCT,
+    ecommerce_cashback_pct: float = 0.0,
 ) -> pd.DataFrame:
-    """在指定基準日評估所有 SKU 的 PDR、CPP、同級排名、價差金額與採購建議燈號。"""
+    """在指定基準日評估所有 SKU 的 PDR、CPP（依 VRAM 分級）、AI 顯存成本、硬體規格與採購建議燈號。"""
     if quotes_df.empty:
         return pd.DataFrame()
 
@@ -166,6 +312,13 @@ def evaluate_all_skus(
         for _, row in benchmarks_df.iterrows()
         if pd.notna(row["score"]) and float(row["score"]) > 0
     }
+    msrp_map = {
+        row["chip"]: int(row["msrp_twd"])
+        for _, row in benchmarks_df.iterrows()
+        if "msrp_twd" in benchmarks_df.columns and pd.notna(row["msrp_twd"]) and float(row["msrp_twd"]) > 0
+    }
+
+    cb_ratio = max(0.0, min(0.30, float(ecommerce_cashback_pct) / 100.0))
 
     pre_rows: list[dict] = []
     for sku_key, grp in hist.groupby("sku_key"):
@@ -188,7 +341,7 @@ def evaluate_all_skus(
             continue
 
         # 若近 60 個日曆天內曾因缺貨或限搭機導致天數不足，但資料庫已有 >= min_valid_days 天真實歷史，
-        # 則往回補齊最近 window_days 個實際報價交易日計算均價，避免誤把有 60~110 天歷史的老卡判成資料不足。
+        # 則往回補齊最近 window_days 個實際報價交易日計算均價，避免誤把老卡判成資料不足。
         if len(daily_win) >= min_valid_days:
             daily_ref = daily_win
         elif len(daily_all) >= min_valid_days:
@@ -197,14 +350,27 @@ def evaluate_all_skus(
             daily_ref = daily_all
 
         latest_dt = daily_ref["quote_dt"].max()
-        latest_day_quotes = grp[grp["quote_dt"] == latest_dt]
+        latest_day_quotes = grp[grp["quote_dt"] == latest_dt].copy()
 
         today_median = float(latest_day_quotes["price_twd"].median())
-        in_stock_quotes = latest_day_quotes[latest_day_quotes["stock_status"] == "in_stock"]
+        in_stock_quotes = latest_day_quotes[latest_day_quotes["stock_status"] == "in_stock"].copy()
         has_in_stock = not in_stock_quotes.empty
-        price_pool = in_stock_quotes if has_in_stock else latest_day_quotes
-        best_row = price_pool.loc[price_pool["price_twd"].idxmin()]
-        today_min = int(best_row["price_twd"])
+        price_pool = in_stock_quotes if has_in_stock else latest_day_quotes.copy()
+
+        # 若使用者開啟電商刷卡回饋試算，僅針對 PChome 24h 套用回饋折算到手價
+        if cb_ratio > 0:
+            price_pool["_eff_price"] = price_pool.apply(
+                lambda r: int(round(float(r["price_twd"]) * (1.0 - cb_ratio)))
+                if str(r["store"]) == "PChome 24h"
+                else int(r["price_twd"]),
+                axis=1,
+            )
+        else:
+            price_pool["_eff_price"] = price_pool["price_twd"].astype(int)
+
+        best_row = price_pool.loc[price_pool["_eff_price"].idxmin()]
+        today_min = int(best_row["_eff_price"])
+        today_list_min = int(best_row["price_twd"])
         best_store = str(best_row["store"])
         best_store_url = str(best_row.get("source_url") or "")
 
@@ -213,19 +379,29 @@ def evaluate_all_skus(
         pdr_pct = ((today_median - ma60) / ma60) * 100.0 if ma60 > 0 else np.nan
         price_diff_twd = int(round(today_median - ma60))
 
-        # 計算 120 天內（資料庫全部紀錄）歷史最低價與近 7 天漲跌（用於「距史低最近」與「近期降價王」排行）
+        # 計算 120 天內歷史最低價、最高價、史低位階與近 7 天漲跌
         hist_low_price = int(daily_all["daily_min"].min())
+        hist_high_price = int(daily_all["daily_min"].max())
         hist_low_rows = daily_all[daily_all["daily_min"] == hist_low_price]
         hist_low_date = hist_low_rows["quote_dt"].max().strftime("%Y-%m-%d")
         diff_from_hist_low = int(today_min - hist_low_price)
-        pct_above_hist_low = round(((today_min - hist_low_price) / hist_low_price) * 100.0, 2) if hist_low_price > 0 else np.nan
+        pct_above_hist_low = (
+            round(((today_min - hist_low_price) / hist_low_price) * 100.0, 2) if hist_low_price > 0 else np.nan
+        )
+        if hist_high_price > hist_low_price:
+            price_percentile_120d = round(
+                max(0.0, min(100.0, ((today_min - hist_low_price) / (hist_high_price - hist_low_price)) * 100.0)),
+                1,
+            )
+        else:
+            price_percentile_120d = 0.0
 
         prior_7d = daily_all[daily_all["quote_dt"] <= (latest_dt - pd.Timedelta(days=7))]
         if not prior_7d.empty:
             ref_7d_price = int(prior_7d.iloc[-1]["daily_min"])
-            change_7d_twd: Optional[int] = int(today_min - ref_7d_price)
+            change_7d_twd: Optional[int] = int(today_list_min - ref_7d_price)
         elif len(daily_all) >= 2:
-            change_7d_twd = int(today_min - int(daily_all.iloc[0]["daily_min"]))
+            change_7d_twd = int(today_list_min - int(daily_all.iloc[0]["daily_min"]))
         else:
             change_7d_twd = None
 
@@ -234,11 +410,24 @@ def evaluate_all_skus(
         brand = str(meta_row["brand"])
         series = str(meta_row["series"])
         vram_gb = int(meta_row["vram_gb"]) if pd.notna(meta_row["vram_gb"]) else None
+        vendor = CHIP_VENDOR.get(chip, "AMD" if chip.startswith("RX ") else "NVIDIA")
         score = bench_map.get(chip)
+        msrp_twd = msrp_map.get(chip)
         cpp = (today_min / score) if score else np.nan
+        cost_per_vram_gb = round(today_min / vram_gb, 1) if vram_gb and vram_gb > 0 else np.nan
         disp_name = format_friendly_sku_name(brand, chip, series, vram_gb)
+
+        specs = _resolve_sku_specs(grp)
         latest_titles_joined = " ".join(latest_day_quotes["raw_title"].astype(str).unique().tolist())
-        search_text = f"{disp_name} {sku_key} {best_store} {latest_titles_joined}".lower()
+        extra_tags = " ".join(
+            [
+                specs["cooling_type"],
+                "白色 white" if specs["is_white"] else "",
+                f"{specs['warranty_years']}年保" if specs["warranty_years"] else "",
+                vendor,
+            ]
+        )
+        search_text = f"{disp_name} {sku_key} {best_store} {latest_titles_joined} {extra_tags}".lower()
 
         src_set = set(grp["data_source"].unique()) if "data_source" in grp.columns else {"live"}
         if src_set == {"simulated"}:
@@ -254,10 +443,13 @@ def evaluate_all_skus(
         else:
             src_label = "即時通路實價"
 
+        c_spec = CHIP_CONSUMER_SPECS.get(chip, {})
+        gta6_spec = estimate_gta6_fps(chip, vram_gb)
         pre_rows.append(
             {
                 "sku_key": sku_key,
                 "display_name": disp_name,
+                "vendor": vendor,
                 "chip": chip,
                 "brand": brand,
                 "brand_zh": BRAND_ZH_MAP.get(brand, brand),
@@ -267,20 +459,37 @@ def evaluate_all_skus(
                 "data_source_label": src_label,
                 "today_median_price": round(today_median, 1),
                 "today_min_price": today_min,
+                "today_list_min_price": today_list_min,
                 "best_store": best_store,
                 "best_store_url": best_store_url,
                 "ma60_price": round(ma60, 1),
+                "msrp_twd": msrp_twd,
                 "price_diff_twd": price_diff_twd,
                 "pdr_pct": round(pdr_pct, 2) if pd.notna(pdr_pct) else np.nan,
                 "hist_low_price": hist_low_price,
+                "hist_high_price": hist_high_price,
                 "hist_low_date": hist_low_date,
                 "diff_from_hist_low": diff_from_hist_low,
                 "pct_above_hist_low": pct_above_hist_low,
+                "price_percentile_120d": price_percentile_120d,
                 "change_7d_twd": change_7d_twd,
                 "valid_days_60d": valid_days_60d,
                 "total_tracked_days": total_tracked_days,
                 "benchmark_score": score,
                 "cpp": round(cpp, 4) if pd.notna(cpp) else np.nan,
+                "perf_per_1k_twd": round((score / today_min) * 1000.0, 1) if (score and today_min > 0) else np.nan,
+                "cost_per_vram_gb": cost_per_vram_gb,
+                "recommended_psu_w": RECOMMENDED_PSU_W.get(chip, 650),
+                "power_connector": c_spec.get("connector", ""),
+                "fps_1080p": c_spec.get("fps_1080p"),
+                "fps_1440p": c_spec.get("fps_1440p"),
+                "fps_4k": c_spec.get("fps_4k"),
+                **gta6_spec,
+                "image_url": specs["image_url"],
+                "length_cm": specs["length_cm"],
+                "cooling_type": specs["cooling_type"],
+                "warranty_years": specs["warranty_years"],
+                "is_white": specs["is_white"],
                 "has_retail_in_stock": has_in_stock,
                 "search_text": search_text,
             }
@@ -291,11 +500,24 @@ def evaluate_all_skus(
 
     df = pd.DataFrame(pre_rows)
 
-    # 計算「同一 GPU 晶片級距」的 CPP 中位數與同級划算度排名（1 代表最划算）
-    peer_medians = df.groupby("chip")["cpp"].median().to_dict()
-    df["peer_cpp_median"] = df["chip"].map(peer_medians).round(4)
-    df["peer_rank"] = df.groupby("chip")["cpp"].rank(method="min", ascending=True).fillna(0).astype(int)
-    df["peer_count"] = df.groupby("chip")["sku_key"].transform("count").astype(int)
+    # 計算「同晶片（含 VRAM 分級）」的 CPP 中位數、同級排名，以及直覺正向「超值分數 (0~100，越高越超值)」
+    df["peer_group"] = assign_peer_groups(df)
+    peer_medians = df.groupby("peer_group")["cpp"].median().to_dict()
+    df["peer_cpp_median"] = df["peer_group"].map(peer_medians).round(4)
+    df["peer_rank"] = df.groupby("peer_group")["cpp"].rank(method="min", ascending=True).fillna(0).astype(int)
+    df["peer_count"] = df.groupby("peer_group")["sku_key"].transform("count").astype(int)
+
+    max_perf_per_1k = float(df["perf_per_1k_twd"].max()) if df["perf_per_1k_twd"].notna().any() else 0.0
+    if max_perf_per_1k > 0:
+        df["value_score"] = ((df["perf_per_1k_twd"] / max_perf_per_1k) * 100.0).round(1)
+    else:
+        df["value_score"] = np.nan
+
+    min_vram_cost = float(df["cost_per_vram_gb"].min()) if df["cost_per_vram_gb"].notna().any() else 0.0
+    if min_vram_cost > 0:
+        df["ai_value_score"] = ((min_vram_cost / df["cost_per_vram_gb"]) * 100.0).round(1)
+    else:
+        df["ai_value_score"] = np.nan
 
     # 依規則判定四種燈號與淺顯易懂的白話採購建議
     signals = []
@@ -311,6 +533,7 @@ def evaluate_all_skus(
             missing_items.append("缺少對應之 3DMark 效能跑分資料")
 
         diff_abs = abs(int(row["price_diff_twd"]))
+        pg_label = row["peer_group"]
 
         if missing_items:
             sig = SIGNAL_INSUFFICIENT
@@ -336,7 +559,7 @@ def evaluate_all_skus(
             sig = SIGNAL_BUY
             adv = (
                 f"現在買比近兩個月均價省下約 NT$ {diff_abs:,}（便宜 {abs(row['pdr_pct']):.1f}%），"
-                f"而且在同級 {row['chip']} 中 CP 值排第 {row['peer_rank']} 名！"
+                f"而且在同級 {pg_label} 中 CP 值排第 {row['peer_rank']} 名！"
                 f"目前「{row['best_store']}」有單卡現貨（NT$ {row['today_min_price']:,}），是很划算的入手好時機。"
             )
             miss = ""
@@ -351,13 +574,17 @@ def evaluate_all_skus(
             elif row["pdr_pct"] <= buy_threshold_pct and row["cpp"] > row["peer_cpp_median"]:
                 adv = (
                     f"這張卡雖比自己前陣子便宜約 NT$ {diff_abs:,}（{row['pdr_pct']:+.1f}%），"
-                    f"但因屬高階散熱／超頻版，同級 {row['chip']} 還有更划算的型號（目前排第 {row['peer_rank']}/{row['peer_count']} 名），"
+                    f"但因屬高階散熱／超頻版，同級 {pg_label} 還有更划算的型號（目前排第 {row['peer_rank']}/{row['peer_count']} 名），"
                     "建議可先切到「CP 值划算排行榜」比對看看。"
                 )
             else:
+                low_hint = (
+                    "目前正貼近 120 天史低區間，有裝機需求可視為相對安全買點。"
+                    if int(row["diff_from_hist_low"]) <= 300 and int(row["total_tracked_days"]) >= 30
+                    else f"若近期有裝機需求可直接至「{row['best_store']}」（NT$ {row['today_min_price']:,}）購買；不急則可等促銷折扣。"
+                )
                 adv = (
-                    f"目前價格與近兩個月平均差不多（波動僅 {row['pdr_pct']:+.1f}%），屬於正常平穩行情、沒有買貴。"
-                    f"若近期有裝機需求可直接至「{row['best_store']}」（NT$ {row['today_min_price']:,}）購買；不急則可等促銷折扣。"
+                    f"目前價格與近兩個月平均差不多（波動僅 {row['pdr_pct']:+.1f}%），屬於正常平穩行情、沒有買貴。{low_hint}"
                 )
 
         signals.append(sig)
@@ -371,18 +598,7 @@ def evaluate_all_skus(
     df["advice"] = advices
     df["missing_reason"] = missing_reasons
 
-    chip_order = {c: idx for idx, c in enumerate([
-        "RTX 5060",
-        "RTX 5060 Ti",
-        "RTX 5060 Ti SUPER",
-        "RTX 5070",
-        "RTX 5070 Ti",
-        "RTX 5070 Ti SUPER",
-        "RTX 5080",
-        "RTX 5080 Ti",
-        "RTX 5080 Ti SUPER",
-        "RTX 5090",
-    ], start=1)}
+    chip_order = {c: idx for idx, c in enumerate(TARGET_CHIPS, start=1)}
     df["_chip_ord"] = df["chip"].map(chip_order).fillna(99)
     df = df.sort_values(["_chip_ord", "cpp", "today_min_price"]).drop(columns=["_chip_ord"]).reset_index(drop=True)
     return df
@@ -427,7 +643,9 @@ def summarize_active_bundle_skus(
         latest_grp = grp[grp["quote_dt"] == latest_dt].copy()
 
         # 優先取「純顯卡限搭機/組裝價」（未包含主機板/機殼組合包價），再以價格排序
-        latest_grp["_is_multi_combo"] = latest_grp["raw_title"].str.contains(r"\+|組合包|大禮包|顯卡\+主機板", regex=True, na=False)
+        latest_grp["_is_multi_combo"] = latest_grp["raw_title"].str.contains(
+            r"\+|組合包|大禮包|顯卡\+主機板", regex=True, na=False
+        )
         latest_grp = latest_grp.sort_values(["_is_multi_combo", "price_twd"], ascending=[True, True])
         best = latest_grp.iloc[0]
 
@@ -438,15 +656,20 @@ def summarize_active_bundle_skus(
         chip = str(best["chip"])
         series = str(best["series"])
         vram_gb = int(best["vram_gb"]) if pd.notna(best["vram_gb"]) else None
+        vendor = CHIP_VENDOR.get(chip, "AMD" if chip.startswith("RX ") else "NVIDIA")
         score = bench_map.get(chip)
         price_val = int(best["price_twd"])
+        specs = _resolve_sku_specs(grp)
 
         disp_name = format_friendly_sku_name(brand, chip, series, vram_gb)
         raw_t = str(best["raw_title"])
+        c_spec = CHIP_CONSUMER_SPECS.get(chip, {})
+        gta6_spec = estimate_gta6_fps(chip, vram_gb)
         rows.append(
             {
                 "sku_key": sku_key,
                 "display_name": disp_name,
+                "vendor": vendor,
                 "chip": chip,
                 "brand": brand,
                 "brand_zh": BRAND_ZH_MAP.get(brand, brand),
@@ -459,7 +682,18 @@ def summarize_active_bundle_skus(
                 "bundle_mode_label": bundle_mode_label,
                 "is_multi_combo": is_multi_combo,
                 "raw_title": raw_t,
-                "search_text": f"{disp_name} {sku_key} {best['store']} {raw_t}".lower(),
+                "image_url": specs["image_url"],
+                "length_cm": specs["length_cm"],
+                "cooling_type": specs["cooling_type"],
+                "warranty_years": specs["warranty_years"],
+                "is_white": specs["is_white"],
+                "recommended_psu_w": RECOMMENDED_PSU_W.get(chip, 650),
+                "power_connector": c_spec.get("connector", ""),
+                "fps_1080p": c_spec.get("fps_1080p"),
+                "fps_1440p": c_spec.get("fps_1440p"),
+                "fps_4k": c_spec.get("fps_4k"),
+                **gta6_spec,
+                "search_text": f"{disp_name} {sku_key} {best['store']} {raw_t} {vendor}".lower(),
                 "benchmark_score": score,
                 "signal": SIGNAL_HOLD,
                 "signal_emoji": "🔒",
@@ -472,3 +706,95 @@ def summarize_active_bundle_skus(
         return out
     out = out.sort_values(["chip", "is_multi_combo", "today_min_price"]).reset_index(drop=True)
     return out
+
+
+def detect_market_alerts(
+    quotes_df: pd.DataFrame,
+    eval_df: pd.DataFrame,
+    big_drop_twd: int = 1000,
+    unbundle_lookback_days: int = 14,
+) -> list[dict]:
+    """偵測值得主動推播給玩家的高價值市場事件：
+    1. 🔓 解除限搭機（原本僅限搭機販售，今日開放單卡現貨）
+    2. 🟢 觸發綠燈推薦入手
+    3. 💎 新創 120 天史低價（累計 >= 30 天且近 7 天有降價）
+    4. 📉 7 天內大降超過 big_drop_twd
+    """
+    if eval_df.empty or quotes_df.empty:
+        return []
+
+    alerts: list[dict] = []
+    q_all = quotes_df[quotes_df["anomaly_flag"] == 0].copy()
+    q_all["quote_dt"] = pd.to_datetime(q_all["quote_date"])
+    latest_dt = q_all["quote_dt"].max()
+
+    # 1. 檢查「解除限搭機」：最近 14 天內曾為 bundle_only、先前無 retail_single、但最新日出現 retail_single 現貨
+    recent_window = q_all[q_all["quote_dt"] >= (latest_dt - pd.Timedelta(days=unbundle_lookback_days))]
+    prior_days = recent_window[recent_window["quote_dt"] < latest_dt]
+    prior_bundle_skus = set(prior_days[prior_days["sale_type"] == "bundle_only"]["sku_key"].unique())
+    prior_retail_skus = set(prior_days[prior_days["sale_type"] == "retail_single"]["sku_key"].unique())
+    unbundled_candidates = prior_bundle_skus - prior_retail_skus
+
+    latest_str = latest_dt.strftime("%Y-%m-%d")
+    active_today = eval_df[eval_df["as_of_date"] == latest_str]
+
+    for _, row in active_today.iterrows():
+        sku = row["sku_key"]
+        base_info = {
+            "sku_key": sku,
+            "display_name": row["display_name"],
+            "chip": row["chip"],
+            "today_min_price": int(row["today_min_price"]),
+            "best_store": row["best_store"],
+            "best_store_url": row.get("best_store_url", ""),
+            "as_of_date": row["as_of_date"],
+        }
+
+        if sku in unbundled_candidates and bool(row["has_retail_in_stock"]):
+            alerts.append(
+                {
+                    **base_info,
+                    "event_type": "unbundled",
+                    "badge": "🔓 解除限搭機開放單買",
+                    "summary": f"原本限搭機／組裝，今日於「{row['best_store']}」開放單卡現貨 NT$ {int(row['today_min_price']):,}！",
+                }
+            )
+            continue
+
+        if row["signal"] == SIGNAL_BUY:
+            alerts.append(
+                {
+                    **base_info,
+                    "event_type": "green_signal",
+                    "badge": "🟢 推薦入手綠燈",
+                    "summary": f"比近 60 天均價省 NT$ {abs(int(row['price_diff_twd'])):,}（{row['pdr_pct']:+.1f}%），同級 CP 第 {int(row['peer_rank'])} 名！",
+                }
+            )
+            continue
+
+        chg_7d = row.get("change_7d_twd")
+        if (
+            int(row["total_tracked_days"]) >= 30
+            and int(row["diff_from_hist_low"]) <= 0
+            and pd.notna(chg_7d)
+            and int(chg_7d) < 0
+        ):
+            alerts.append(
+                {
+                    **base_info,
+                    "event_type": "new_hist_low",
+                    "badge": "💎 新創 120 天史低價",
+                    "summary": f"今日下探 NT$ {int(row['today_min_price']):,}（近 7 天降 NT$ {abs(int(chg_7d)):,}），刷新 {int(row['total_tracked_days'])} 天追蹤新低！",
+                }
+            )
+        elif pd.notna(chg_7d) and int(chg_7d) <= -abs(big_drop_twd):
+            alerts.append(
+                {
+                    **base_info,
+                    "event_type": "big_drop",
+                    "badge": "📉 單週大幅降價",
+                    "summary": f"近 7 天大降 NT$ {abs(int(chg_7d)):,}，目前「{row['best_store']}」最低 NT$ {int(row['today_min_price']):,}！",
+                }
+            )
+
+    return alerts
