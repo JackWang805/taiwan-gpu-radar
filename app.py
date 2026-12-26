@@ -582,7 +582,7 @@ def _get_config_val(key: str, default: str = "") -> str:
 PUBLIC_APP_URL = _get_config_val("PUBLIC_APP_URL", "https://taiwan-gpu-radar.streamlit.app").rstrip("/")
 ADMIN_PASSWORD = _get_config_val("ADMIN_PASSWORD", "")
 GEMINI_API_KEY = _get_config_val("GEMINI_API_KEY", "")
-GEMINI_MODEL = _get_config_val("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = _get_config_val("GEMINI_MODEL", "gemini-flash-latest")
 IS_LOCAL_ADMIN = _get_config_val("GPU_RADAR_LOCAL_ADMIN", "") == "1"
 
 if "watchlist_skus" not in st.session_state:

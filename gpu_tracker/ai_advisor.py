@@ -15,8 +15,8 @@ from typing import Optional
 import pandas as pd
 import requests
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-FALLBACK_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite")
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+FALLBACK_GEMINI_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest")
 _DISCOVERED_MODELS_CACHE: list[str] = []
 
 
@@ -34,7 +34,10 @@ def _discover_gemini_models(api_key: str, timeout: int = 8) -> list[str]:
             return []
         models = resp.json().get("models") or []
         candidates: list[str] = []
-        skip_tokens = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "aqa", "learnlm", "gemma")
+        skip_tokens = (
+            "embedding", "imagen", "veo", "tts", "audio", "robotics",
+            "aqa", "learnlm", "gemma", "omni", "image", "computer-use", "deep-research",
+        )
         for m in models:
             methods = m.get("supportedGenerationMethods") or []
             if "generateContent" not in methods:
@@ -45,19 +48,22 @@ def _discover_gemini_models(api_key: str, timeout: int = 8) -> list[str]:
                 continue
             candidates.append(raw_name)
 
-        def _rank(name: str) -> tuple[int, str]:
+        def _sort_key(name: str) -> tuple[int, float, str]:
             low = name.lower()
-            if "flash" in low and "lite" not in low and "thinking" not in low and "exp" not in low:
-                return (0, name)
+            ver_m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+            ver = float(ver_m.group(1)) if ver_m else 0.0
+            if low in ("gemini-flash-latest", "gemini-flash-lite-latest"):
+                return (0, 99.0 if "lite" not in low else 98.0, low)
+            if "flash" in low and "lite" not in low and "exp" not in low:
+                return (1, -ver, low)
             if "flash-lite" in low:
-                return (1, name)
+                return (2, -ver, low)
             if "flash" in low:
-                return (2, name)
-            return (3, name)
+                return (3, -ver, low)
+            return (4, -ver, low)
 
-        # 同優先級下反序讓版本號較新（如 3.x / 2.5）排前面
-        candidates.sort(key=lambda n: (_rank(n)[0], -ord(n[7]) if len(n) > 7 else 0, n))
-        _DISCOVERED_MODELS_CACHE.extend(candidates[:8])
+        candidates.sort(key=_sort_key)
+        _DISCOVERED_MODELS_CACHE.extend(candidates[:10])
         return list(_DISCOVERED_MODELS_CACHE)
     except Exception:
         return []
@@ -409,10 +415,10 @@ def ask_gemini_verdict(
                     pass
                 err_trace.append(f"{cand_model}:{status_code}" + (f"({err_hint})" if err_hint else ""))
                 if status_code in (404, 429, 503):
-                    if not discovered_added and len(tried) >= 2:
+                    if not discovered_added:
                         discovered_added = True
                         for dm in _discover_gemini_models(key, timeout=min(8, timeout)):
-                            if dm not in tried and dm not in candidate_models and len(candidate_models) < 6:
+                            if dm not in tried and dm not in candidate_models and len(candidate_models) < 8:
                                 candidate_models.append(dm)
                     continue
                 break
