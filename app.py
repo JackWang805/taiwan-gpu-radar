@@ -490,7 +490,7 @@ def _get_config_val(key: str, default: str = "") -> str:
     return default
 
 
-PUBLIC_APP_URL = _get_config_val("PUBLIC_APP_URL", "").rstrip("/")
+PUBLIC_APP_URL = _get_config_val("PUBLIC_APP_URL", "https://taiwan-gpu-radar.streamlit.app").rstrip("/")
 ADMIN_PASSWORD = _get_config_val("ADMIN_PASSWORD", "")
 IS_LOCAL_ADMIN = _get_config_val("GPU_RADAR_LOCAL_ADMIN", "") == "1"
 
