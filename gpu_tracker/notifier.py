@@ -10,7 +10,7 @@
 - DISCORD_WEBHOOK_URL: Discord 頻道 Webhook 網址
 - TELEGRAM_BOT_TOKEN: Telegram Bot Token
 - TELEGRAM_CHAT_ID: Telegram 群組／頻道 Chat ID
-- PUBLIC_APP_URL: 顯卡買手雷達公開網站網址（選填，將自動附上單卡直達連結）
+- PUBLIC_APP_URL: 顯卡雷達公開網站網址（選填，將自動附上單卡直達連結）
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def format_alerts_text(alerts: list[dict], app_url: str = "") -> str:
     """將事件清單格式化為適合 Telegram / 終端機檢視的純文字摘要。"""
     if not alerts:
         return "今日無重大降價或解除限搭機事件。"
-    lines = [f"🎯 顯卡買手雷達｜今日重點快報（共 {len(alerts)} 則）", ""]
+    lines = [f"🎯 顯卡雷達｜今日重點快報（共 {len(alerts)} 則）", ""]
     for item in alerts[:15]:
         link = _build_card_url(item, app_url)
         lines.append(f"{item['badge']}｜{item['display_name']}")
@@ -80,7 +80,7 @@ def send_discord_alerts(
         embeds.append(embed)
 
     payload = {
-        "username": "顯卡買手雷達",
+        "username": "顯卡雷達",
         "content": f"📡 偵測到 **{len(alerts)} 筆** 顯卡重點買點／解禁動態：",
         "embeds": embeds,
     }
