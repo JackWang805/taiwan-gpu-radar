@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import json
 import os
 import threading
 from urllib.parse import urlencode
@@ -20,6 +21,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from gpu_tracker.ai_advisor import ask_gemini_verdict, find_best_alternatives
 from gpu_tracker.backtest import run_threshold_sensitivity, run_walk_forward_backtest
 from gpu_tracker.config import (
     CHIP_CONSUMER_SPECS,
@@ -373,6 +375,66 @@ section[data-testid="stSidebar"] .block-container {
     margin-top: 0.28rem;
 }
 
+/* 極簡 AI 買手評斷結果卡 */
+.ai-verdict-card {
+    margin: 0.55rem 0 0.75rem 0;
+    padding: 0.9rem 1.15rem;
+    border-radius: 13px;
+    background: #FFFFFF;
+    border: 1px solid #C7D2FE;
+    border-left: 4px solid #4F46E5;
+    box-shadow: 0 4px 14px rgba(79, 70, 229, 0.08);
+}
+.ai-v-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.45rem;
+    margin-bottom: 0.45rem;
+}
+.ai-v-title {
+    font-size: 0.88rem;
+    font-weight: 800;
+    color: #312E81;
+}
+.ai-v-score {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 800;
+    color: #FFFFFF;
+}
+.ai-v-oneliner {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: #0F172A;
+    margin-bottom: 0.55rem;
+}
+.ai-v-list {
+    margin: 0.2rem 0 0.5rem 0;
+    padding-left: 1.1rem;
+    font-size: 0.83rem;
+    color: #334155;
+    line-height: 1.55;
+}
+.ai-v-alt {
+    padding: 0.45rem 0.72rem;
+    border-radius: 9px;
+    background: #F5F3FF;
+    border: 1px solid #DDD6FE;
+    font-size: 0.81rem;
+    color: #4C1D95;
+    font-weight: 600;
+}
+.ai-v-foot {
+    margin-top: 0.35rem;
+    font-size: 0.71rem;
+    color: #64748B;
+}
+
 .section-title {
     font-size: 1.02rem;
     font-weight: 700;
@@ -492,10 +554,14 @@ def _get_config_val(key: str, default: str = "") -> str:
 
 PUBLIC_APP_URL = _get_config_val("PUBLIC_APP_URL", "https://taiwan-gpu-radar.streamlit.app").rstrip("/")
 ADMIN_PASSWORD = _get_config_val("ADMIN_PASSWORD", "")
+GEMINI_API_KEY = _get_config_val("GEMINI_API_KEY", "")
+GEMINI_MODEL = _get_config_val("GEMINI_MODEL", "gemini-2.5-flash")
 IS_LOCAL_ADMIN = _get_config_val("GPU_RADAR_LOCAL_ADMIN", "") == "1"
 
 if "watchlist_skus" not in st.session_state:
     st.session_state["watchlist_skus"] = []
+if "ai_verdict_req_count" not in st.session_state:
+    st.session_state["ai_verdict_req_count"] = 0
 
 
 def _get_db_version() -> float:
@@ -557,6 +623,31 @@ def _cached_sensitivity(
 ) -> pd.DataFrame:
     q_df, b_df = _cached_load_data(db_ver, sources_tuple, chips_tuple)
     return run_threshold_sensitivity(q_df, b_df, thresholds=[3.0, 5.0, 7.0], horizon_days=horizon_days)
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _cached_ai_verdict(
+    sku_key: str,
+    as_of_date: str,
+    today_min_price: int,
+    use_case: str,
+    urgency: str,
+    has_key: bool,
+    sku_payload_json: str,
+    alts_json: str,
+) -> dict:
+    """全站 6 小時共用快取：同卡、同價、同情境全站僅呼叫 1 次 Gemini API。"""
+    _ = (sku_key, as_of_date, today_min_price, has_key)
+    sku_series = pd.Series(json.loads(sku_payload_json))
+    alts = json.loads(alts_json)
+    return ask_gemini_verdict(
+        sku_series,
+        alts,
+        use_case=use_case,
+        urgency=urgency,
+        api_key=GEMINI_API_KEY if has_key else "",
+        model=GEMINI_MODEL,
+    )
 
 
 @st.cache_resource
@@ -663,6 +754,32 @@ def _render_price_thermometer(row: pd.Series) -> str:
         "<div class='thermo-track'>"
         f"<div class='thermo-dot' style='left:{pct_clamped:.1f}%;'></div>"
         "</div>"
+        "</div>"
+    )
+
+
+def _render_ai_verdict_card(result: dict) -> str:
+    sc = float(result.get("score", 7.0))
+    badge_bg = "#16A34A" if sc >= 8.0 else ("#CA8A04" if sc >= 6.4 else "#DC2626")
+    verdict = html.escape(str(result.get("verdict") or ""))
+    one_liner = html.escape(str(result.get("one_liner") or ""))
+    pros_html = "".join(f"<li>✅ {html.escape(str(p))}</li>" for p in (result.get("pros") or []))
+    cons_html = "".join(f"<li>⚠️ {html.escape(str(c))}</li>" for c in (result.get("cons") or []))
+    alt_tip = html.escape(str(result.get("alternative_tip") or ""))
+    src = str(result.get("source") or "")
+    src_lbl = f"由 {src.replace('gemini:', 'Google ')} 即時評斷（6 小時全站快取）" if src.startswith("gemini:") else "由內建量化買手規則引擎即時評斷"
+    note = str(result.get("note") or "").strip()
+    foot_txt = f"{src_lbl}" + (f" · {note}" if note else "")
+    return (
+        "<div class='ai-verdict-card'>"
+        "<div class='ai-v-head'>"
+        "<span class='ai-v-title'>✨ AI 買手評斷結論</span>"
+        f"<span class='ai-v-score' style='background:{badge_bg};'>{sc:.1f} / 10 ｜ {verdict}</span>"
+        "</div>"
+        f"<div class='ai-v-oneliner'>{one_liner}</div>"
+        f"<ul class='ai-v-list'>{pros_html}{cons_html}</ul>"
+        f"<div class='ai-v-alt'>🔄 {alt_tip}</div>"
+        f"<div class='ai-v-foot'>{html.escape(foot_txt)}</div>"
         "</div>"
     )
 
@@ -1169,6 +1286,53 @@ with tab_buy:
 
         if sku_row["best_store"] == "原價屋":
             st.caption(f"🧭 原價屋估價單無單品獨立連結：點開後展開「第 12 項 顯示卡」按 `Ctrl+F` 搜尋 `{sku_row['series'].replace(' OC', '')}` 即可定位。")
+
+        # 極簡 AI 買手深度評斷（按一下才呼叫，全站 6 小時共用快取）
+        ai_c1, ai_c2, ai_c3 = st.columns([1.15, 1.0, 1.35])
+        with ai_c1:
+            ai_use_case = st.selectbox(
+                "你的用途",
+                options=["1080p 遊戲", "2K 遊戲", "4K 遊戲", "本地 AI"],
+                index=3 if is_ai_mode else 1,
+                key=f"ai_uc_{selected_sku}",
+                label_visibility="collapsed",
+            )
+        with ai_c2:
+            ai_urgency = st.selectbox(
+                "急迫度",
+                options=["不急可等", "急著裝機"],
+                index=0,
+                key=f"ai_ug_{selected_sku}",
+                label_visibility="collapsed",
+            )
+        with ai_c3:
+            ask_ai_clicked = st.button("✨ 問 AI 值不值得買", key=f"ask_ai_{selected_sku}", width="stretch")
+
+        ai_state_key = f"ai_res_{selected_sku}_{ai_use_case}_{ai_urgency}"
+        if ask_ai_clicked:
+            if st.session_state["ai_verdict_req_count"] >= 20 and ai_state_key not in st.session_state:
+                st.warning("本次瀏覽已達 AI 查詢次數上限，重新整理頁面即可重試。")
+            else:
+                alts = find_best_alternatives(sku_row, eval_df_all, max_n=2)
+                sku_clean_dict = {
+                    k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
+                    for k, v in sku_row.to_dict().items()
+                }
+                with st.spinner("🤖 AI 買手正在比對 120 天歷史價、規格與同價位競品..."):
+                    st.session_state[ai_state_key] = _cached_ai_verdict(
+                        sku_key=str(sku_row["sku_key"]),
+                        as_of_date=str(sku_row["as_of_date"]),
+                        today_min_price=int(sku_row["today_min_price"]),
+                        use_case=ai_use_case,
+                        urgency=ai_urgency,
+                        has_key=bool(GEMINI_API_KEY),
+                        sku_payload_json=json.dumps(sku_clean_dict, ensure_ascii=False),
+                        alts_json=json.dumps(alts, ensure_ascii=False),
+                    )
+                    st.session_state["ai_verdict_req_count"] += 1
+
+        if ai_state_key in st.session_state:
+            st.markdown(_render_ai_verdict_card(st.session_state[ai_state_key]), unsafe_allow_html=True)
 
         # 4 張核心白話 KPI 卡（極簡對齊）
         diff_val = int(sku_row["price_diff_twd"])

@@ -523,3 +523,58 @@ class TestProductV2Upgrades:
         assert g16["gta6_native_1440p"] > g8["gta6_native_1440p"]
         assert "8GB" in g8["gta6_badge"]
         assert estimate_gta6_fps("RX 9070 XT", 16)["gta6_upscaler"] == "FSR 4"
+
+    def test_ai_advisor_alternatives_fallback_and_gemini_mock(self, monkeypatch):
+        from gpu_tracker.ai_advisor import ask_gemini_verdict, find_best_alternatives
+
+        rows = [
+            clean_quote_record("2026-12-26", "原價屋", "微星 RTX 5070 12G VENTUS 2X OC", 30990, "in_stock"),
+            clean_quote_record("2026-12-26", "欣亞數位", "藍寶石 PULSE RX 9070 XT 16G", 29990, "in_stock"),
+            clean_quote_record("2026-12-26", "原價屋", "技嘉 RTX 5070 12G WINDFORCE OC", 28990, "in_stock"),
+        ]
+        q_df = pd.DataFrame(rows)
+        b_df = pd.DataFrame(
+            [
+                {"chip": "RTX 5070", "score": 22500.0, "vram_gb": 12, "msrp_twd": 19990},
+                {"chip": "RX 9070 XT", "score": 29800.0, "vram_gb": 16, "msrp_twd": 22990},
+            ]
+        )
+        ev = evaluate_all_skus(q_df, b_df)
+        msi_row = ev[ev["sku_key"] == "MSI RTX 5070 VENTUS 2X OC 12GB"].iloc[0]
+
+        alts = find_best_alternatives(msi_row, ev, max_n=2)
+        assert len(alts) == 2
+        assert any(a["vendor"] == "AMD" for a in alts)
+
+        # 1) 無 API Key 時自動降級至本地規則引擎，結構完整不報錯
+        fb = ask_gemini_verdict(msi_row, alts, use_case="2K 遊戲", urgency="不急可等", api_key="")
+        assert fb["source"] == "rule_fallback"
+        assert 1.0 <= fb["score"] <= 10.0
+        assert len(fb["pros"]) >= 1 and len(fb["cons"]) >= 1
+        assert fb["alternative_tip"]
+
+        # 2) 模擬 Gemini API 成功回傳結構化 JSON
+        class _FakeResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": '{"score": 7.6, "verdict": "可買，但有更香選擇", "one_liner": "行情合理，但同價位隔壁 RX 9070 XT 更超值。", "pros": ["DLSS 4+5 生態完整", "單卡現貨免搭機"], "cons": ["比 RX 9070 XT 貴 $1,000"], "alternative_tip": "可考慮藍寶石 RX 9070 XT (16GB) 省 $1,000 且效能更強。"}'
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+        monkeypatch.setattr("gpu_tracker.ai_advisor.requests.post", lambda *a, **kw: _FakeResp())
+        res = ask_gemini_verdict(msi_row, alts, use_case="2K 遊戲", urgency="不急可等", api_key="AIza_TEST_KEY")
+        assert res["source"].startswith("gemini:")
+        assert res["score"] == 7.6
+        assert res["verdict"] == "可買，但有更香選擇"
