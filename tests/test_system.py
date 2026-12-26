@@ -694,3 +694,75 @@ class TestProductV2Upgrades:
         assert v_ml["has_ml"] is True
         assert v_ml["score"] < v_plain["score"]
         assert any("ML 預測" in c for c in v_ml["cons"])
+
+        # 4) 驗證 RTX 50 獨佔 DLSS 5 GTA 6 幀率推估（AMD RX 9000 應為 None）
+        from gpu_tracker.config import estimate_gta6_fps
+        g5070 = estimate_gta6_fps("RTX 5070", 12)
+        assert g5070["gta6_native_1440p"] < g5070["gta6_dlss5_1440p"] < g5070["gta6_fg_1440p"]
+        g9070 = estimate_gta6_fps("RX 9070 XT", 16)
+        assert g9070["gta6_dlss5_1440p"] is None
+
+    def test_120d_vs_365d_low_split_and_ml_sqlite_precache(self, tmp_path):
+        import time
+        from gpu_tracker.db import init_db, load_benchmarks
+        from gpu_tracker.metrics import evaluate_all_skus
+        from gpu_tracker.ml_predictor import load_or_compute_ml_forecast, precompute_and_save_ml_forecast
+
+        test_db = tmp_path / "test_cache.db"
+        init_db(test_db)
+        b_df = load_benchmarks(test_db)
+
+        # 建立一筆 220 天前的早期特價 (19,990)，以及近 60 天穩定在 22,990~23,990 的序列
+        rows = [
+            {
+                "quote_date": "2026-05-01",
+                "store": "原價屋",
+                "brand": "ASUS",
+                "chip": "RTX 5070",
+                "series": "PRIME",
+                "vram_gb": 12,
+                "sku_key": "ASUS RTX 5070 PRIME 12GB",
+                "price_twd": 19990,
+                "sale_type": "retail_single",
+                "stock_status": "in_stock",
+                "anomaly_flag": 0,
+                "source_url": "",
+                "data_source": "pc_stonks",
+                "raw_title": "ASUS RTX 5070 PRIME",
+            }
+        ]
+        base_dt = pd.Timestamp("2026-10-25")
+        for d in range(60):
+            rows.append(
+                {
+                    "quote_date": (base_dt + pd.Timedelta(days=d)).strftime("%Y-%m-%d"),
+                    "store": "原價屋",
+                    "brand": "ASUS",
+                    "chip": "RTX 5070",
+                    "series": "PRIME",
+                    "vram_gb": 12,
+                    "sku_key": "ASUS RTX 5070 PRIME 12GB",
+                    "price_twd": 22990 if d < 59 else 22990,
+                    "sale_type": "retail_single",
+                    "stock_status": "in_stock",
+                    "anomaly_flag": 0,
+                    "source_url": "",
+                    "data_source": "pc_stonks",
+                    "raw_title": "ASUS RTX 5070 PRIME",
+                }
+            )
+        q_df = pd.DataFrame(rows)
+        ev = evaluate_all_skus(q_df, b_df)
+        r0 = ev.iloc[0]
+        # 近 120 天史低應為 22,990（不被 220 天前的 19,990 拉偏），全年史低則誠實保留 19,990
+        assert int(r0["hist_low_price"]) == 22990
+        assert int(r0["all_time_low_price"]) == 19990
+        assert float(r0["price_percentile_120d"]) == 0.0
+
+        # 驗證 ML 預計算寫入 SQLite 後可於毫秒級秒讀一致結果
+        p1, rep1 = precompute_and_save_ml_forecast(q_df, horizon_days=14, db_path=test_db)
+        t0 = time.perf_counter()
+        p2, rep2 = load_or_compute_ml_forecast(q_df, horizon_days=14, db_path=test_db)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert p1 == p2 and rep1 == rep2
+        assert elapsed_ms < 100.0

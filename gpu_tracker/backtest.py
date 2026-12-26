@@ -34,11 +34,12 @@ def _prepare_daily_panel(
     benchmarks_df: pd.DataFrame,
     window_days: int,
 ) -> pd.DataFrame:
-    """預先彙整每個 (sku_key, quote_dt) 的無前視偏差滾動指標，供高速回測使用。"""
+    """向量化彙整每個 (sku_key, quote_dt) 的無前視偏差滾動指標，供 365 天萬筆級資料毫秒級高速回測使用。"""
     valid = filter_valid_retail_quotes(quotes_df)
     if valid.empty:
         return pd.DataFrame()
 
+    valid = valid.copy()
     valid["quote_dt"] = pd.to_datetime(valid["quote_date"])
     bench_map = {
         row["chip"]: float(row["score"])
@@ -46,30 +47,34 @@ def _prepare_daily_panel(
         if pd.notna(row["score"]) and float(row["score"]) > 0
     }
 
-    rows = []
-    for (sku_key, qdt), grp in valid.groupby(["sku_key", "quote_dt"]):
-        in_stock = grp[grp["stock_status"] == "in_stock"]
-        has_in_stock = not in_stock.empty
-        pool = in_stock if has_in_stock else grp
-        chip = str(grp["chip"].iloc[0])
-        vram_val = grp["vram_gb"].dropna().iloc[0] if "vram_gb" in grp.columns and not grp["vram_gb"].dropna().empty else None
-        score = bench_map.get(chip)
-        today_min = int(pool["price_twd"].min())
-        rows.append(
-            {
-                "sku_key": sku_key,
-                "chip": chip,
-                "vram_gb": int(vram_val) if vram_val is not None else np.nan,
-                "quote_dt": qdt,
-                "daily_median": float(grp["price_twd"].median()),
-                "today_min": today_min,
-                "has_in_stock": has_in_stock,
-                "benchmark_score": score,
-                "cpp": (today_min / score) if score else np.nan,
-            }
-        )
+    valid["_in_stock_price"] = np.where(valid["stock_status"] == "in_stock", valid["price_twd"], np.nan)
+    agg_dict: dict = {
+        "chip": ("chip", "first"),
+        "daily_median": ("price_twd", "median"),
+        "all_min": ("price_twd", "min"),
+        "instock_min": ("_in_stock_price", "min"),
+    }
+    if "vram_gb" in valid.columns:
+        agg_dict["vram_gb"] = ("vram_gb", "first")
 
-    panel = pd.DataFrame(rows).sort_values(["sku_key", "quote_dt"]).reset_index(drop=True)
+    panel = (
+        valid.groupby(["sku_key", "quote_dt"], as_index=False)
+        .agg(**agg_dict)
+        .sort_values(["sku_key", "quote_dt"])
+        .reset_index(drop=True)
+    )
+    if "vram_gb" not in panel.columns:
+        panel["vram_gb"] = np.nan
+
+    panel["has_in_stock"] = panel["instock_min"].notna()
+    panel["today_min"] = np.where(panel["has_in_stock"], panel["instock_min"], panel["all_min"]).astype(int)
+    panel["benchmark_score"] = panel["chip"].map(bench_map)
+    panel["cpp"] = np.where(
+        panel["benchmark_score"].notna() & (panel["benchmark_score"] > 0),
+        panel["today_min"] / panel["benchmark_score"],
+        np.nan,
+    )
+    panel = panel.drop(columns=["all_min", "instock_min"])
     panel["peer_group"] = assign_peer_groups(panel)
 
     # 逐 SKU 計算嚴格向後（<= t）的 60 日滾動均價與有效天數
@@ -94,14 +99,10 @@ def _count_signal_episodes(bt_df: pd.DataFrame, target_signal: str) -> int:
     """將同一 SKU 連續多日觸發相同燈號合併為 1 次獨立波段事件（降低時間序列自相關高估）。"""
     if bt_df.empty:
         return 0
-    episodes = 0
-    for _, grp in bt_df.sort_values(["sku_key", "eval_date"]).groupby("sku_key"):
-        prev = None
-        for sig in grp["signal"]:
-            if sig == target_signal and prev != target_signal:
-                episodes += 1
-            prev = sig
-    return episodes
+    ordered = bt_df.sort_values(["sku_key", "eval_date"])
+    is_target = ordered["signal"] == target_signal
+    prev_sig = ordered.groupby("sku_key")["signal"].shift(1)
+    return int((is_target & (prev_sig != target_signal)).sum())
 
 
 def run_walk_forward_backtest(
@@ -112,9 +113,10 @@ def run_walk_forward_backtest(
     min_valid_days: int = MIN_VALID_DAYS_FOR_SIGNAL,
     buy_threshold_pct: float = DEFAULT_BUY_THRESHOLD_PCT,
     wait_threshold_pct: float = DEFAULT_WAIT_THRESHOLD_PCT,
+    _prepared_panel: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """執行全歷史逐日無前視偏差回測，回傳 (逐日回測明細表, 彙總績效指標)。"""
-    panel = _prepare_daily_panel(quotes_df, benchmarks_df, window_days=window_days)
+    panel = _prepared_panel if _prepared_panel is not None else _prepare_daily_panel(quotes_df, benchmarks_df, window_days=window_days)
     if panel.empty:
         return pd.DataFrame(), {}
 
@@ -125,69 +127,61 @@ def run_walk_forward_backtest(
             "message": f"歷史天數不足以完成回測（目前 {len(all_dates)} 天，至少需 {min_valid_days + horizon_days + 1} 天）",
         }
 
-    price_map = {
-        (row["sku_key"], row["quote_dt"]): float(row["daily_median"])
-        for _, row in panel.iterrows()
-    }
-
     max_eval_dt = all_dates[len(all_dates) - horizon_days - 1]
     eligible = panel[
         (panel["valid_days_60d"] >= min_valid_days)
         & (panel["benchmark_score"].notna())
         & (panel["quote_dt"] <= max_eval_dt)
-    ]
+    ].copy()
+    if eligible.empty:
+        return pd.DataFrame(), {"total_evaluated": 0, "message": "無符合回測條件之樣本"}
 
-    records: list[dict] = []
-    for _, row in eligible.iterrows():
-        qdt = row["quote_dt"]
-        future_dt = qdt + pd.Timedelta(days=horizon_days)
-        future_price = None
-        for offset in (0, 1, -1, 2, -2):
-            cand = price_map.get((row["sku_key"], future_dt + pd.Timedelta(days=offset)))
-            if cand is not None:
-                future_price = cand
-                break
-        if future_price is None:
-            continue
+    # 向量化查詢未來 horizon_days（容許 0, +1, -1, +2, -2 日就近對齊）的實際價格
+    lookup = panel.set_index(["sku_key", "quote_dt"])["daily_median"]
+    fut_price = pd.Series(np.nan, index=eligible.index, dtype=float)
+    for offset in (0, 1, -1, 2, -2):
+        missing_mask = fut_price.isna()
+        if not missing_mask.any():
+            break
+        sub = eligible.loc[missing_mask]
+        keys = pd.MultiIndex.from_arrays([sub["sku_key"], sub["quote_dt"] + pd.Timedelta(days=horizon_days + offset)])
+        fut_price.loc[missing_mask] = lookup.reindex(keys).values
 
-        pdr = float(row["pdr_pct"])
-        if pdr >= wait_threshold_pct:
-            sig = SIGNAL_WAIT
-        elif (
-            pdr <= buy_threshold_pct
-            and pd.notna(row["cpp"])
-            and pd.notna(row["peer_cpp_median"])
-            and float(row["cpp"]) <= float(row["peer_cpp_median"])
-            and bool(row["has_in_stock"])
-        ):
-            sig = SIGNAL_BUY
-        else:
-            sig = SIGNAL_HOLD
+    eligible["future_price"] = fut_price
+    eligible = eligible[eligible["future_price"].notna()].copy()
+    if eligible.empty:
+        return pd.DataFrame(), {"total_evaluated": 0, "message": "無符合回測條件之樣本"}
 
-        entry_price = float(row["daily_median"])
-        future_change_pct = ((future_price - entry_price) / entry_price) * 100.0
-        hit_relative_low = future_change_pct >= -1.0
+    is_wait = eligible["pdr_pct"] >= wait_threshold_pct
+    is_buy = (
+        (~is_wait)
+        & (eligible["pdr_pct"] <= buy_threshold_pct)
+        & eligible["cpp"].notna()
+        & eligible["peer_cpp_median"].notna()
+        & (eligible["cpp"] <= eligible["peer_cpp_median"])
+        & eligible["has_in_stock"].astype(bool)
+    )
+    eligible["signal"] = np.where(is_wait, SIGNAL_WAIT, np.where(is_buy, SIGNAL_BUY, SIGNAL_HOLD))
+    label_map = {s: f"{SIGNAL_META[s]['emoji']} {s}" for s in (SIGNAL_BUY, SIGNAL_HOLD, SIGNAL_WAIT)}
+    eligible["signal_label"] = eligible["signal"].map(label_map)
 
-        records.append(
-            {
-                "eval_date": pd.Timestamp(qdt).strftime("%Y-%m-%d"),
-                "sku_key": row["sku_key"],
-                "chip": row["chip"],
-                "peer_group": row["peer_group"],
-                "signal": sig,
-                "signal_label": f"{SIGNAL_META[sig]['emoji']} {sig}",
-                "entry_price": round(entry_price, 1),
-                "future_price": round(future_price, 1),
-                "future_change_pct": round(future_change_pct, 2),
-                "pdr_pct": round(pdr, 2),
-                "cpp": round(float(row["cpp"]), 4),
-                "hit_relative_low": hit_relative_low,
-            }
-        )
-
-    bt_df = pd.DataFrame(records)
-    if bt_df.empty:
-        return bt_df, {"total_evaluated": 0, "message": "無符合回測條件之樣本"}
+    future_change_raw = ((eligible["future_price"] - eligible["daily_median"]) / eligible["daily_median"]) * 100.0
+    bt_df = pd.DataFrame(
+        {
+            "eval_date": eligible["quote_dt"].dt.strftime("%Y-%m-%d"),
+            "sku_key": eligible["sku_key"],
+            "chip": eligible["chip"],
+            "peer_group": eligible["peer_group"],
+            "signal": eligible["signal"],
+            "signal_label": eligible["signal_label"],
+            "entry_price": eligible["daily_median"].round(1),
+            "future_price": eligible["future_price"].round(1),
+            "future_change_pct": future_change_raw.round(2),
+            "pdr_pct": eligible["pdr_pct"].round(2),
+            "cpp": eligible["cpp"].round(4),
+            "hit_relative_low": future_change_raw >= -1.0,
+        }
+    ).reset_index(drop=True)
 
     buy_rows = bt_df[bt_df["signal"] == SIGNAL_BUY]
     hold_rows = bt_df[bt_df["signal"] == SIGNAL_HOLD]
@@ -225,7 +219,8 @@ def run_threshold_sensitivity(
     thresholds: list[float] = (3.0, 5.0, 7.0),
     horizon_days: int = 14,
 ) -> pd.DataFrame:
-    """比較不同 PDR 門檻（如 ±3%、±5%、±7%）在歷史回測下的表現。"""
+    """比較不同 PDR 門檻（如 ±3%、±5%、±7%）在歷史回測下的表現（共用預建面板避免重複計算）。"""
+    shared_panel = _prepare_daily_panel(quotes_df, benchmarks_df, window_days=DEFAULT_PDR_WINDOW_DAYS)
     rows = []
     for th in thresholds:
         _, summ = run_walk_forward_backtest(
@@ -234,6 +229,7 @@ def run_threshold_sensitivity(
             horizon_days=horizon_days,
             buy_threshold_pct=-abs(th),
             wait_threshold_pct=abs(th),
+            _prepared_panel=shared_panel,
         )
         rows.append(
             {

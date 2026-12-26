@@ -333,7 +333,9 @@ def ask_gemini_verdict(
             "4k": int(sku_row["fps_4k"]) if pd.notna(sku_row.get("fps_4k")) else None,
         },
         "gta6_est_2k_native_and_fg": (
-            f"原生~{int(sku_row['gta6_native_1440p'])} / 開{sku_row.get('gta6_upscaler', 'DLSS 4')}~{int(sku_row['gta6_fg_1440p'])} FPS"
+            f"原生~{int(sku_row['gta6_native_1440p'])} / 開{sku_row.get('gta6_upscaler', 'DLSS 4')}~{int(sku_row['gta6_fg_1440p'])}"
+            + (f" / 開DLSS 5神經渲染~{int(sku_row['gta6_dlss5_1440p'])}" if pd.notna(sku_row.get("gta6_dlss5_1440p")) else "")
+            + " FPS"
             if pd.notna(sku_row.get("gta6_native_1440p"))
             else None
         ),

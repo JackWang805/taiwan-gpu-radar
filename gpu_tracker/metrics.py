@@ -379,11 +379,21 @@ def evaluate_all_skus(
         pdr_pct = ((today_median - ma60) / ma60) * 100.0 if ma60 > 0 else np.nan
         price_diff_twd = int(round(today_median - ma60))
 
-        # 計算 120 天內歷史最低價、最高價、史低位階與近 7 天漲跌
-        hist_low_price = int(daily_all["daily_min"].min())
-        hist_high_price = int(daily_all["daily_min"].max())
-        hist_low_rows = daily_all[daily_all["daily_min"] == hist_low_price]
+        # 精準區分「近 120 天近期行情史低／位階」與「全歷史（如 365 天）全年史低」，避免半年前舊低價讓近期溫度計永久失真
+        cutoff_120d = latest_dt - pd.Timedelta(days=120)
+        daily_120 = daily_all[daily_all["quote_dt"] >= cutoff_120d]
+        if daily_120.empty:
+            daily_120 = daily_all
+
+        hist_low_price = int(daily_120["daily_min"].min())
+        hist_high_price = int(daily_120["daily_min"].max())
+        hist_low_rows = daily_120[daily_120["daily_min"] == hist_low_price]
         hist_low_date = hist_low_rows["quote_dt"].max().strftime("%Y-%m-%d")
+
+        all_time_low_price = int(daily_all["daily_min"].min())
+        all_time_low_rows = daily_all[daily_all["daily_min"] == all_time_low_price]
+        all_time_low_date = all_time_low_rows["quote_dt"].max().strftime("%Y-%m-%d")
+
         diff_from_hist_low = int(today_min - hist_low_price)
         pct_above_hist_low = (
             round(((today_min - hist_low_price) / hist_low_price) * 100.0, 2) if hist_low_price > 0 else np.nan
@@ -469,6 +479,8 @@ def evaluate_all_skus(
                 "hist_low_price": hist_low_price,
                 "hist_high_price": hist_high_price,
                 "hist_low_date": hist_low_date,
+                "all_time_low_price": all_time_low_price,
+                "all_time_low_date": all_time_low_date,
                 "diff_from_hist_low": diff_from_hist_low,
                 "pct_above_hist_low": pct_above_hist_low,
                 "price_percentile_120d": price_percentile_120d,

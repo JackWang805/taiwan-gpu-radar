@@ -23,7 +23,7 @@ import streamlit as st
 
 from gpu_tracker.ai_advisor import ask_gemini_verdict, find_best_alternatives
 from gpu_tracker.backtest import run_threshold_sensitivity, run_walk_forward_backtest
-from gpu_tracker.ml_predictor import train_and_predict_drop_14d
+from gpu_tracker.ml_predictor import load_or_compute_ml_forecast, precompute_and_save_ml_forecast
 from gpu_tracker.config import (
     CHIP_CONSUMER_SPECS,
     DB_PATH,
@@ -55,6 +55,7 @@ from gpu_tracker.metrics import (
     build_chip_floor_series,
     build_daily_sku_series,
     build_store_daily_series,
+    detect_market_alerts,
     evaluate_all_skus,
     filter_valid_retail_quotes,
     summarize_active_bundle_skus,
@@ -80,7 +81,17 @@ html, body, [class*="css"] {
 .block-container {
     padding-top: 1.9rem;
     padding-bottom: 2.2rem;
-    max-width: 1360px;
+    padding-left: 2.0rem;
+    padding-right: 2.0rem;
+    max-width: 1380px;
+}
+
+div.stButton > button,
+div.stLinkButton > a,
+div[data-testid="stPopover"] > div > button {
+    padding-left: 0.5rem !important;
+    padding-right: 0.5rem !important;
+    font-size: 0.85rem !important;
 }
 
 header[data-testid="stHeader"] {
@@ -148,10 +159,13 @@ section[data-testid="stSidebar"] .block-container {
     background: #FFFFFF;
     border: 1px solid #E2E8F0;
     border-radius: 13px;
-    padding: 0.82rem 0.98rem;
+    padding: 0.82rem 0.95rem;
     border-top: 3px solid var(--accent, #2563EB);
     box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
-    height: 100%;
+    min-height: 116px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
 }
 .kpi-label {
     font-size: 0.78rem;
@@ -178,33 +192,40 @@ section[data-testid="stSidebar"] .block-container {
     border: 1px solid #E2E8F0;
     border-top: 3.5px solid #16A34A;
     border-radius: 14px;
-    padding: 0.92rem 1.05rem;
+    padding: 0.9rem 1.0rem;
     box-shadow: 0 3px 10px rgba(15, 23, 42, 0.04);
     margin-bottom: 0.4rem;
+    min-height: 170px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
 }
 .pick-top-row {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.32rem;
     margin-bottom: 0.35rem;
+    flex-wrap: nowrap;
 }
 .pick-tag {
-    font-size: 0.72rem;
+    font-size: 0.71rem;
     font-weight: 700;
     color: #15803D;
     background: #DCFCE7;
-    padding: 2px 8px;
+    padding: 2px 7px;
     border-radius: 999px;
+    white-space: nowrap;
 }
 .score-badge {
-    font-size: 0.72rem;
+    font-size: 0.71rem;
     font-weight: 800;
     color: #1D4ED8;
     background: #EFF6FF;
     border: 1px solid #BFDBFE;
-    padding: 2px 8px;
+    padding: 2px 7px;
     border-radius: 999px;
+    white-space: nowrap;
 }
 .pick-name {
     font-size: 0.94rem;
@@ -541,11 +562,38 @@ div[data-testid="stDataFrame"], details[data-testid="stExpander"] {
     border: 1px solid #E2E8F0;
 }
 
+/* 極簡今日市場異動快報條（有事件才顯示） */
+.alert-ticker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 0.65rem;
+    background: linear-gradient(90deg, #ECFDF5 0%, #EFF6FF 100%);
+    border: 1px solid #A7F3D0;
+    border-radius: 11px;
+    padding: 0.52rem 0.9rem;
+    margin-bottom: 0.65rem;
+    font-size: 0.82rem;
+    color: #0F172A;
+}
+.alert-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 999px;
+    padding: 0.14rem 0.62rem;
+    font-size: 0.77rem;
+    font-weight: 600;
+    color: #1E293B;
+}
+
 @media (max-width: 768px) {
     .block-container {
-        padding-top: 2.2rem !important;
-        padding-left: 0.65rem !important;
-        padding-right: 0.65rem !important;
+        padding-top: 2.0rem !important;
+        padding-left: 0.6rem !important;
+        padding-right: 0.6rem !important;
     }
     .slim-brand { font-size: 1.12rem; }
     .stTabs [data-baseweb="tab-list"] {
@@ -557,6 +605,30 @@ div[data-testid="stDataFrame"], details[data-testid="stExpander"] {
         white-space: nowrap;
         padding: 0.4rem 0.78rem;
         font-size: 0.85rem;
+    }
+    div[data-testid="stImage"] img {
+        max-height: 145px !important;
+        width: auto !important;
+        object-fit: contain !important;
+        margin: 0 auto !important;
+        display: block !important;
+    }
+    .spotlight-card {
+        padding: 0.88rem 0.95rem !important;
+    }
+    .spotlight-title {
+        font-size: 1.08rem !important;
+    }
+    .gta6-grid {
+        grid-template-columns: 1fr !important;
+        gap: 0.28rem !important;
+    }
+    .kpi-card, .pick-card {
+        padding: 0.7rem 0.82rem !important;
+        margin-bottom: 0.35rem !important;
+    }
+    div[data-testid="stHorizontalBlock"] {
+        gap: 0.42rem !important;
     }
 }
 </style>
@@ -659,7 +731,18 @@ def _cached_ml_forecast(
     chips_tuple: tuple[str, ...],
 ) -> tuple[dict[str, dict], dict]:
     q_df, _ = _cached_load_data(db_ver, sources_tuple, chips_tuple)
-    return train_and_predict_drop_14d(q_df, horizon_days=14)
+    return load_or_compute_ml_forecast(q_df, horizon_days=14)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_market_alerts(
+    db_ver: float,
+    sources_tuple: tuple[str, ...],
+    chips_tuple: tuple[str, ...],
+) -> list[dict]:
+    q_df, _ = _cached_load_data(db_ver, sources_tuple, chips_tuple)
+    ev_df = _cached_evaluate(db_ver, sources_tuple, chips_tuple, 0.0)
+    return detect_market_alerts(q_df, ev_df, big_drop_twd=1000)
 
 
 @st.cache_resource
@@ -731,6 +814,9 @@ def _perform_live_sync(check_history_gap: bool = True) -> tuple[int, list, int]:
             total += upsert_quotes(rep.records)
     save_store_health(reports)
     set_meta("last_live_refresh_ts", dt.datetime.now().isoformat(timespec="seconds"))
+    fresh_q = load_quotes(data_sources=["live", "pc_stonks", "csv_import"])
+    if not fresh_q.empty:
+        precompute_and_save_ml_forecast(fresh_q, horizon_days=14)
     st.cache_data.clear()
     return total, reports, gap_cnt
 
@@ -788,26 +874,28 @@ def _render_signal_badge(signal: str) -> str:
 
 
 def _render_price_thermometer(row: pd.Series) -> str:
-    """CamelCamelCamel 風格 120 天價格位階溫度計。"""
+    """CamelCamelCamel 風格近 120 天近期價格位階溫度計（同步補充全年史低參考）。"""
     low_p = int(row.get("hist_low_price", row["today_min_price"]))
     high_p = int(row.get("hist_high_price", row["today_min_price"]))
+    all_low_p = int(row.get("all_time_low_price") or low_p)
     cur_p = int(row["today_min_price"])
     pct = float(row.get("price_percentile_120d", 0.0))
     pct_clamped = max(2.0, min(98.0, pct))
     if high_p <= low_p:
-        pos_label = "💎 追蹤期間價格穩定（正處歷史最低價）"
+        pos_label = "💎 近 120 天價格穩定（正處近期最低價）"
     elif pct <= 20:
-        pos_label = f"🟢 位於近 120 天低檔區（{pct:.0f}% 位階，貼近史低）"
+        pos_label = f"🟢 位於近 120 天低檔區（{pct:.0f}% 位階，貼近近期史低）"
     elif pct <= 60:
         pos_label = f"🟡 位於近 120 天中段區（{pct:.0f}% 位階）"
     else:
-        pos_label = f"🔴 位於近 120 天高檔區（{pct:.0f}% 位階，偏貴）"
+        pos_label = f"🔴 位於近 120 天高檔區（{pct:.0f}% 位階，近期偏貴）"
+    all_low_hint = f"（全年最低 NT$ {all_low_p:,}）" if all_low_p < low_p else ""
     return (
         "<div class='thermo-wrap'>"
         "<div class='thermo-labels'>"
-        f"<span>💎 120天史低 NT$ {low_p:,}</span>"
+        f"<span>💎 近120天低 NT$ {low_p:,}{html.escape(all_low_hint)}</span>"
         f"<span><strong>{html.escape(pos_label)}</strong>（現價 NT$ {cur_p:,}）</span>"
-        f"<span>📈 史高 NT$ {high_p:,}</span>"
+        f"<span>📈 近120天高 NT$ {high_p:,}</span>"
         "</div>"
         "<div class='thermo-track'>"
         f"<div class='thermo-dot' style='left:{pct_clamped:.1f}%;'></div>"
@@ -864,11 +952,17 @@ def _render_ai_verdict_card(result: dict) -> str:
 
 
 def _render_gta6_box(row: pd.Series) -> str:
-    """渲染 GTA 6 PC 版（高畫質＋光追）原生與 DLSS 4 / FSR 4 預估幀率卡片。"""
+    """渲染 GTA 6 PC 版（高畫質＋光追）原生、DLSS 4 / FSR 4 與 RTX 50 獨佔 DLSS 5 預估幀率卡片。"""
     if pd.isna(row.get("gta6_native_1440p")):
         return ""
     up = html.escape(str(row.get("gta6_upscaler") or "DLSS 4"))
     badge = html.escape(str(row.get("gta6_badge") or ""))
+    dlss5_line = ""
+    if pd.notna(row.get("gta6_dlss5_1440p")):
+        dlss5_line = (
+            f"<span><strong>✨ 開 DLSS 5（神經渲染＋多畫格）：</strong>"
+            f"1080p ~{int(row['gta6_dlss5_1080p'])} ｜ 2K ~{int(row['gta6_dlss5_1440p'])} ｜ 4K ~{int(row['gta6_dlss5_4k'])} FPS</span>"
+        )
     return (
         "<div class='gta6-box'>"
         "<div class='gta6-head'>"
@@ -878,8 +972,9 @@ def _render_gta6_box(row: pd.Series) -> str:
         "<div class='gta6-grid'>"
         f"<span><strong>原生高畫質：</strong>1080p ~{int(row['gta6_native_1080p'])} ｜ 2K ~{int(row['gta6_native_1440p'])} ｜ 4K ~{int(row['gta6_native_4k'])} FPS</span>"
         f"<span><strong>開 {up}＋畫格生成：</strong>1080p ~{int(row['gta6_fg_1080p'])} ｜ 2K ~{int(row['gta6_fg_1440p'])} ｜ 4K ~{int(row['gta6_fg_4k'])} FPS</span>"
+        f"{dlss5_line}"
         "</div>"
-        "<div class='gta6-note'>※ GTA 6 PC 版尚未正式發售，數值係依架構算力、VRAM 容量與 RAGE 引擎負載推估（RTX 50 系列另獨佔支援 DLSS 5 神經渲染畫質增強）。</div>"
+        "<div class='gta6-note'>※ GTA 6 PC 版尚未發售，為依算力與 VRAM 推估；DLSS 5 神經渲染（RTX 50 獨佔）以寫實光影為主，搭配多畫格生成仍具約 20%~30% 神經算力開銷。</div>"
         "</div>"
     )
 
@@ -1145,33 +1240,70 @@ score_title = "AI 超值分" if is_ai_mode else "超值分數"
 
 # ==================== TAB 1：找顯卡・看買點 ====================
 with tab_buy:
-    # 1. 首屏直出：今日最值得看的 3 張精選卡（有綠燈優先顯示，否則自動挑最貼近 120 天史低＋高超值分 Top 3）
+    # 0. 今日市場異動快報（有綠燈／解禁單買／新史低／7天大降才顯示精簡一列，平盤時自動隱藏零干擾）
+    market_alerts = _cached_market_alerts(db_ver, sources_tuple, chips_tuple)
+    if market_alerts:
+        visible_sku_set = set(eval_df["sku_key"]) if not eval_df.empty else set()
+        shown_alerts = [a for a in market_alerts if a["sku_key"] in visible_sku_set][:3] or market_alerts[:3]
+        chips_html = "".join(
+            f"<span class='alert-chip'>{html.escape(str(a['badge']))} · {html.escape(str(a['display_name']))}（{html.escape(str(a['best_store']))} NT$ {int(a['today_min_price']):,}）</span>"
+            for a in shown_alerts
+        )
+        more_txt = f" <span style='font-size:0.75rem;color:#475569;'>等共 {len(market_alerts)} 則今日異動</span>" if len(market_alerts) > 3 else ""
+        st.markdown(
+            f"<div class='alert-ticker'><strong>📢 今日市場異動快報：</strong>{chips_html}{more_txt}</div>",
+            unsafe_allow_html=True,
+        )
+
+    # 1. 首屏直出：依使用者是否選擇「預算上限」智慧切換推卡邏輯
     if not eval_df.empty:
-        green_picks = eval_df[eval_df["signal"] == SIGNAL_BUY].sort_values([score_col, "pdr_pct"], ascending=[False, True]).head(3)
-        if not green_picks.empty:
-            picks_df = green_picks
-            picks_heading = "🔥 今日超值買點（綠燈推薦 Top 3）"
+        if budget_limit is not None:
+            # 預算導向模式：優先推薦「該預算甜蜜帶內效能最強＋高超值分＋現貨無溢價」的不同晶片代表卡
+            in_stock_pool = eval_df[eval_df["has_retail_in_stock"] == True].copy()  # noqa: E712
+            cand_pool = in_stock_pool if not in_stock_pool.empty else eval_df.copy()
+            non_red = cand_pool[cand_pool["signal"] != SIGNAL_WAIT]
+            if not non_red.empty:
+                cand_pool = non_red
+            sweet_floor = int(budget_limit * 0.55)
+            sweet_pool = cand_pool[cand_pool["today_min_price"] >= sweet_floor]
+            if len(sweet_pool) >= 2:
+                cand_pool = sweet_pool
+            sort_cols = (["vram_gb", score_col, "benchmark_score"] if is_ai_mode else ["benchmark_score", score_col])
+            cand_pool = cand_pool.sort_values(sort_cols, ascending=[False] * len(sort_cols))
+            # 優先每個同級距挑最划算的 1 張代表卡，讓新手一眼比較 3 種最佳組機方案
+            dedup_picks = cand_pool.drop_duplicates(subset=["peer_group"], keep="first").head(3)
+            if len(dedup_picks) < min(3, len(cand_pool)):
+                rem = cand_pool[~cand_pool["sku_key"].isin(set(dedup_picks["sku_key"]))].head(3 - len(dedup_picks))
+                picks_df = pd.concat([dedup_picks, rem], ignore_index=True)
+            else:
+                picks_df = dedup_picks
+            picks_heading = f"🎯 NT$ {budget_limit:,} 預算內最強超值推薦 Top {len(picks_df)}"
         else:
-            tracked_pool = eval_df[eval_df["total_tracked_days"] >= 30].copy()
-            picks_df = (tracked_pool if not tracked_pool.empty else eval_df).sort_values(
-                ["pct_above_hist_low", score_col], ascending=[True, False]
-            ).head(3)
-            picks_heading = "💎 今日最貼近 120 天史低精選（點擊直接看走勢）"
+            green_picks = eval_df[eval_df["signal"] == SIGNAL_BUY].sort_values([score_col, "pdr_pct"], ascending=[False, True]).head(3)
+            if not green_picks.empty:
+                picks_df = green_picks
+                picks_heading = "🔥 今日超值買點（綠燈推薦 Top 3）"
+            else:
+                tracked_pool = eval_df[eval_df["total_tracked_days"] >= 30].copy()
+                picks_df = (tracked_pool if not tracked_pool.empty else eval_df).sort_values(
+                    ["pct_above_hist_low", score_col], ascending=[True, False]
+                ).head(3)
+                picks_heading = "💎 今日最貼近近 120 天史低精選（點擊直接看走勢）"
 
         st.markdown(f"<div class='section-title'>{picks_heading}</div>", unsafe_allow_html=True)
         p_cols = st.columns(len(picks_df))
         for idx_p, (col, (_, prow)) in enumerate(zip(p_cols, picks_df.iterrows())):
             v_sc = prow.get(score_col)
-            sc_txt = f"{score_title} {v_sc:.0f}/100" if pd.notna(v_sc) else ""
+            sc_txt = f"{'AI分' if is_ai_mode else '超值'} {v_sc:.0f}/100" if pd.notna(v_sc) else ""
             diff_low = int(prow["diff_from_hist_low"])
             sub_txt = (
-                "💎 正處 120 天歷史最低點！"
+                "💎 正處近 120 天最低點！"
                 if diff_low <= 0
-                else f"距 120 天史低 +NT$ {diff_low:,} · 2K ~{int(prow['fps_1440p'])} FPS"
+                else f"距120天低 +NT$ {diff_low:,} · 2K ~{int(prow['fps_1440p'])} FPS"
                 if pd.notna(prow.get("fps_1440p"))
-                else f"距 120 天史低 +NT$ {diff_low:,}"
+                else f"距120天低 +NT$ {diff_low:,}"
             )
-            tag_txt = "🟢 推薦入手" if prow["signal"] == SIGNAL_BUY else f"史低 NT$ {int(prow['hist_low_price']):,}"
+            tag_txt = "🟢 推薦入手" if prow["signal"] == SIGNAL_BUY else f"低點 ${int(prow['hist_low_price']):,}"
             with col:
                 st.markdown(
                     f"""
@@ -1321,20 +1453,30 @@ with tab_buy:
         else:
             st.markdown(card_html, unsafe_allow_html=True)
 
-        # 3 顆俐落行動按鈕
+        # 4 顆俐落行動按鈕（最低價通路 ＋ momo 一鍵查券價 ＋ 收藏比較 ＋ 複製小卡）
         in_wl = selected_sku in st.session_state["watchlist_skus"]
-        act_c1, act_c2, act_c3 = st.columns([1.8, 1.1, 1.1])
+        momo_kw = f"{sku_row['brand']} {sku_row['chip']} {str(sku_row.get('series') or '').replace(' OC', '').strip()}".strip()
+        momo_url = f"https://www.momoshop.com.tw/search/searchShop.jsp?{urlencode({'keyword': momo_kw})}"
+        store_short = "PChome" if sku_row["best_store"] == "PChome 24h" else ("欣亞" if sku_row["best_store"] == "欣亞數位" else str(sku_row["best_store"]))
+        act_c1, act_c2, act_c3, act_c4 = st.columns([1.75, 1.0, 0.85, 0.9])
         with act_c1:
             if sku_row.get("best_store_url"):
-                cb_note = " 折後" if ecommerce_cashback_pct > 0 and sku_row["best_store"] == "PChome 24h" else ""
+                cb_note = "折後" if ecommerce_cashback_pct > 0 and sku_row["best_store"] == "PChome 24h" else ""
                 st.link_button(
-                    f"🛒 {sku_row['best_store']} NT$ {int(sku_row['today_min_price']):,}{cb_note} ↗",
+                    f"🛒 {store_short} NT$ {int(sku_row['today_min_price']):,}{cb_note} ↗",
                     url=str(sku_row["best_store_url"]),
                     type="primary",
                     width="stretch",
                 )
         with act_c2:
-            if st.button("⭐ 已收藏比較" if in_wl else "☆ 加入比較", key=f"wl_{selected_sku}", width="stretch"):
+            st.link_button(
+                "🛍️ momo 查價 ↗",
+                url=momo_url,
+                help=f"開啟 momo 購物網搜尋「{momo_kw}」即時售價、mo 幣與折價券",
+                width="stretch",
+            )
+        with act_c3:
+            if st.button("⭐ 已藏" if in_wl else "☆ 比較", key=f"wl_{selected_sku}", width="stretch"):
                 if in_wl:
                     st.session_state["watchlist_skus"].remove(selected_sku)
                 else:
@@ -1342,8 +1484,8 @@ with tab_buy:
                         st.session_state["watchlist_skus"].pop(0)
                     st.session_state["watchlist_skus"].append(selected_sku)
                 st.rerun()
-        with act_c3:
-            with st.popover("📋 複製小卡", width="stretch"):
+        with act_c4:
+            with st.popover("📋 小卡", width="stretch"):
                 diff_txt = (
                     f"比近60天均價省 NT$ {abs(int(sku_row['price_diff_twd'])):,}"
                     if int(sku_row["price_diff_twd"]) < 0
@@ -1351,6 +1493,7 @@ with tab_buy:
                 )
                 gta6_line = (
                     f"\n・GTA 6 預估(2K高畫質)：原生 ~{int(sku_row['gta6_native_1440p'])} FPS / 開 {sku_row.get('gta6_upscaler', 'DLSS 4')} ~{int(sku_row['gta6_fg_1440p'])} FPS"
+                    + (f" / 開 DLSS 5 神經渲染 ~{int(sku_row['gta6_dlss5_1440p'])} FPS" if pd.notna(sku_row.get("gta6_dlss5_1440p")) else "")
                     if pd.notna(sku_row.get("gta6_native_1440p"))
                     else ""
                 )
@@ -1420,9 +1563,15 @@ with tab_buy:
         # 4 張核心白話 KPI 卡（極簡對齊）
         diff_val = int(sku_row["price_diff_twd"])
         diff_sub = f"省 NT$ {abs(diff_val):,}（{sku_row['pdr_pct']:+.1f}%）" if diff_val < 0 else f"貴 NT$ {diff_val:,}（{sku_row['pdr_pct']:+.1f}%）"
+        all_low_val = int(sku_row.get("all_time_low_price") or sku_row["hist_low_price"])
+        hist_low_sub = (
+            f"出現於 {sku_row['hist_low_date']} · 全年低 NT$ {all_low_val:,}"
+            if all_low_val < int(sku_row["hist_low_price"])
+            else f"出現於 {sku_row['hist_low_date']}（亦為全年最低）"
+        )
         k1, k2, k3, k4 = st.columns(4)
         k1.markdown(_render_kpi_card("今日最低入手價", f"NT$ {int(sku_row['today_min_price']):,}", f"最便宜：{sku_row['best_store']}", "#10B981"), unsafe_allow_html=True)
-        k2.markdown(_render_kpi_card("120 天史低價", f"NT$ {int(sku_row['hist_low_price']):,}", f"出現於 {sku_row['hist_low_date']}", "#2563EB"), unsafe_allow_html=True)
+        k2.markdown(_render_kpi_card("近 120 天史低價", f"NT$ {int(sku_row['hist_low_price']):,}", hist_low_sub, "#2563EB"), unsafe_allow_html=True)
         k3.markdown(_render_kpi_card("近 60 天平均價", f"NT$ {sku_row['ma60_price']:,.0f}", diff_sub, "#64748B"), unsafe_allow_html=True)
         v_score_str = f"{sku_row[score_col]:.0f} / 100 分" if pd.notna(sku_row.get(score_col)) else "N/A"
         v_sub = f"{sku_row['peer_group']} 第 {int(sku_row['peer_rank'])}/{int(sku_row['peer_count'])} 名"
@@ -1797,7 +1946,7 @@ with tab_rank:
     # 整合：🌴 GTA 6 PC 版預估幀率與最低入場成本對照
     st.divider()
     st.markdown("<div class='section-title'>🌴 GTA 6 PC 版預估幀率對照（看你的螢幕解析度該買哪張卡！）</div>", unsafe_allow_html=True)
-    g_c1, g_c2 = st.columns([1.2, 1.3])
+    g_c1, g_c2 = st.columns([1.0, 2.0])
     with g_c1:
         gta6_res = st.radio(
             "目標解析度",
@@ -1806,7 +1955,16 @@ with tab_rank:
             horizontal=True,
         )
     with g_c2:
-        gta6_use_fg = st.toggle("⚡ 開啟 DLSS 4 / FSR 4", value=True, help="開啟超解析與畫格生成（Frame Generation）預估幀率")
+        gta6_mode = st.radio(
+            "畫質／加速模式",
+            options=[
+                "⚡ DLSS 4 / FSR 4（最高幀率）",
+                "✨ DLSS 5 神經渲染（RTX 50 獨佔）",
+                "🎯 原生高畫質＋光追",
+            ],
+            index=0,
+            horizontal=True,
+        )
 
     gta6_rows = []
     # 依晶片＋代表 VRAM 整理（自動將 5060 Ti 8GB/16GB 與 9060 XT 8GB/16GB 分列顯示顯存差異）
@@ -1825,10 +1983,19 @@ with tab_rank:
         ("NVIDIA", "RTX 5060", 8),
     ]
     res_key = "1080p" if gta6_res.startswith("1080") else ("1440p" if gta6_res.startswith("2K") else "4k")
-    fps_field = f"gta6_{'fg' if gta6_use_fg else 'native'}_{res_key}"
+    if gta6_mode.startswith("✨"):
+        fps_field = f"gta6_dlss5_{res_key}"
+        mode_lbl = "開啟 DLSS 5 神經渲染＋多畫格 · RTX 50 獨佔"
+    elif gta6_mode.startswith("⚡"):
+        fps_field = f"gta6_fg_{res_key}"
+        mode_lbl = "開啟 DLSS 4 / FSR 4＋畫格生成"
+    else:
+        fps_field = f"gta6_native_{res_key}"
+        mode_lbl = "原生高畫質＋光追"
+
     for vnd, chp, vrm in gta6_targets:
         g_info = estimate_gta6_fps(chp, vrm)
-        if not g_info:
+        if not g_info or g_info.get(fps_field) is None:
             continue
         # 抓取該 (晶片, VRAM) 目前全市場最低單卡實價
         min_p_val = None
@@ -1849,7 +2016,6 @@ with tab_rank:
             }
         )
     gta6_df = pd.DataFrame(gta6_rows).sort_values("fps", ascending=True)
-    mode_lbl = "開啟 DLSS 4 / FSR 4＋畫格生成" if gta6_use_fg else "原生高畫質＋光追"
     fig_g6 = px.bar(
         gta6_df,
         x="fps",
@@ -1861,7 +2027,7 @@ with tab_rank:
         title=f"GTA 6 預估平均幀率｜{gta6_res}（{mode_lbl}）",
         labels={"fps": "預估平均 FPS（越高越流暢）", "label": "", "vendor": "陣營"},
     )
-    fig_g6.add_vline(x=60, line_dash="dash", line_color="#C026D3", line_width=2, annotation_text="60 FPS 順玩線", annotation_position="bottom right")
+    fig_g6.add_vline(x=60, line_dash="dash", line_color="#C026D3", line_width=2, annotation_text="60 FPS 順玩線", annotation_position="top right")
     fig_g6.update_traces(textposition="outside", cliponaxis=False, textfont={"size": 11})
     _style_plotly(fig_g6, height=max(430, len(gta6_df) * 35 + 115))
     fig_g6.update_layout(

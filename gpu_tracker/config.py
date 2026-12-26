@@ -115,6 +115,22 @@ def estimate_gta6_fps(chip: str, vram_gb: int | None = None) -> dict:
     else:
         badge = "⚠️ 1080p 高畫質順玩（8GB 顯存 2K 建議降材質）"
 
+    # NVIDIA RTX 50 系列獨佔支援 DLSS 5（3D 引導神經渲染＋多畫格生成）：
+    # 神經渲染提升寫實光影約需 20%~30% 額外算力與顯存開銷，8GB 卡在高解析度降幅較明顯
+    if chip.startswith("RTX 50"):
+        if low_vram_8g:
+            d5_1080 = max(45, int(round(f1080 * 0.74)))
+            d5_1440 = max(30, int(round(f1440 * 0.68)))
+            d5_4k = max(16, int(round(f4k * 0.62)))
+        else:
+            d5_1080 = int(round(f1080 * 0.78))
+            d5_1440 = int(round(f1440 * 0.78))
+            d5_4k = int(round(f4k * 0.76))
+    else:
+        d5_1080 = None
+        d5_1440 = None
+        d5_4k = None
+
     return {
         "gta6_native_1080p": n1080,
         "gta6_native_1440p": n1440,
@@ -122,6 +138,9 @@ def estimate_gta6_fps(chip: str, vram_gb: int | None = None) -> dict:
         "gta6_fg_1080p": f1080,
         "gta6_fg_1440p": f1440,
         "gta6_fg_4k": f4k,
+        "gta6_dlss5_1080p": d5_1080,
+        "gta6_dlss5_1440p": d5_1440,
+        "gta6_dlss5_4k": d5_4k,
         "gta6_upscaler": upscaler,
         "gta6_badge": badge,
     }

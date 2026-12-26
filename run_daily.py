@@ -24,6 +24,7 @@ from gpu_tracker.db import (
     upsert_quotes,
 )
 from gpu_tracker.metrics import detect_market_alerts, evaluate_all_skus
+from gpu_tracker.ml_predictor import precompute_and_save_ml_forecast
 from gpu_tracker.notifier import dispatch_alerts
 from gpu_tracker.scrapers import parse_history_csv, scrape_all_stores, scrape_pc_stonks_history
 from gpu_tracker.seed_data import generate_simulated_history
@@ -95,6 +96,13 @@ def main() -> None:
         quotes_df = load_quotes()
     bench_df = load_benchmarks()
     eval_df = evaluate_all_skus(quotes_df, bench_df)
+    if not quotes_df.empty:
+        preds_ml, rep_ml = precompute_and_save_ml_forecast(quotes_df, horizon_days=14)
+        if rep_ml.get("status") == "ok":
+            print(
+                f"[ML 預計算快取] 已寫入 SQLite（預測 {len(preds_ml)} 款｜樣本 {rep_ml['train_samples']:,} 筆｜"
+                f"AUC={rep_ml['roc_auc']}｜Top10% Lift={rep_ml['top10_lift']}x）"
+            )
     if not eval_df.empty:
         print("\n=== 最新採購燈號摘要（前 20 筆） ===")
         cols = ["peer_group", "sku_key", "today_median_price", "today_min_price", "pdr_pct", "cpp", "signal_label"]

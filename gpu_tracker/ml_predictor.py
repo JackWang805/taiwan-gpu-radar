@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -15,8 +17,19 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import brier_score_loss, roc_auc_score
 
-from .config import BENCHMARK_SCORES
+from .config import BENCHMARK_SCORES, DB_PATH
+from .db import get_meta, set_meta
 from .metrics import assign_peer_groups, filter_valid_retail_quotes
+
+ML_CACHE_META_KEY = "ml_drop_14d_cache_v1"
+
+
+def _compute_quotes_fingerprint(quotes_df: pd.DataFrame) -> str:
+    if quotes_df is None or quotes_df.empty:
+        return "empty"
+    max_dt = str(quotes_df["quote_date"].max())
+    total_p = int(quotes_df["price_twd"].sum()) if "price_twd" in quotes_df.columns else 0
+    return f"{len(quotes_df)}:{max_dt}:{total_p}"
 
 FEATURE_COLS = [
     "pdr_60d_pct",
@@ -35,6 +48,8 @@ FEATURE_COLS = [
     "premium_vs_msrp_pct",
     "peer_rank_pct",
     "peer_mom_14d_pct",
+    "mkt_up_ratio_30d",
+    "mkt_drop_ratio_30d",
     "in_stock",
     "log_price",
 ]
@@ -53,6 +68,8 @@ FEATURE_LABELS_ZH = {
     "premium_vs_sku_min_pct": "相對他通路最低價溢價",
     "peer_rank_pct": "同級距價位百分位",
     "peer_mom_14d_pct": "同級距 14 天行情動能",
+    "mkt_up_ratio_30d": "全市場近 30 天漲價比例（大盤氣溫）",
+    "mkt_drop_ratio_30d": "全市場近 30 天降價比例（大盤氣溫）",
     "pct_rank_90d": "90 天區間高低位置",
     "dist_from_high_pct": "距 90 天高點回檔幅",
     "hist_drop_count": "歷史降價調整次數",
@@ -191,7 +208,19 @@ def _build_same_store_feature_panel(
         g["drop_pct_14d"] = drop_pct
         frames.append(g)
 
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+
+    # 嚴格當日全市場大盤氣溫特徵（僅使用各卡當日向後 30 天動能，零前視偏差）
+    mkt_daily = (
+        out.groupby("quote_dt", as_index=False)
+        .agg(
+            mkt_up_ratio_30d=("mom_30d_pct", lambda s: float((s > 1.0).mean())),
+            mkt_drop_ratio_30d=("mom_30d_pct", lambda s: float((s < -1.0).mean())),
+        )
+    )
+    return out.merge(mkt_daily, on="quote_dt", how="left")
 
 
 def _explain_card_driver(row: pd.Series, risk_level: str) -> str:
@@ -267,7 +296,7 @@ def train_and_predict_drop_14d(
             continue
         tr_end = dates_sorted[idx]
         te_start = tr_end + pd.Timedelta(days=horizon_days)
-        te_end = te_start + pd.Timedelta(days=20)
+        te_end = te_start + pd.Timedelta(days=30)
         tr = labeled[labeled["quote_dt"] <= tr_end]
         te = labeled[(labeled["quote_dt"] >= te_start) & (labeled["quote_dt"] <= te_end)]
         if len(tr) < 80 or len(te) < 30:
@@ -277,14 +306,18 @@ def train_and_predict_drop_14d(
         if y_tr.nunique() < 2 or y_te.nunique() < 2 or int(y_te.sum()) < 3:
             continue
 
+        # 近期時間衰減權重（半衰期 180 天）：保留完整漲跌週期同時更重視近期行情
+        age_days_tr = (tr_end - tr["quote_dt"]).dt.days.clip(lower=0).values.astype(float)
+        sw_tr = np.power(0.5, age_days_tr / 180.0)
+
         clf_cv = RandomForestClassifier(
-            n_estimators=120,
-            max_depth=5,
-            min_samples_leaf=20,
+            n_estimators=100,
+            max_depth=6,
+            min_samples_leaf=25,
             random_state=42,
             n_jobs=1,
         )
-        clf_cv.fit(tr[FEATURE_COLS].fillna(0.0), y_tr)
+        clf_cv.fit(tr[FEATURE_COLS].fillna(0.0), y_tr, sample_weight=sw_tr)
         prob_te = clf_cv.predict_proba(te[FEATURE_COLS].fillna(0.0))[:, 1]
         auc = float(roc_auc_score(y_te, prob_te))
         brier = float(brier_score_loss(y_te, prob_te))
@@ -304,15 +337,19 @@ def train_and_predict_drop_14d(
             }
         )
 
-    # 2. 使用全部已標記歷史訓練最終推論模型
+    # 2. 使用全部已標記歷史（搭配 180 天半衰期近期加權）訓練最終推論模型
+    max_lab_dt = labeled["quote_dt"].max()
+    age_days_all = (max_lab_dt - labeled["quote_dt"]).dt.days.clip(lower=0).values.astype(float)
+    sw_all = np.power(0.5, age_days_all / 180.0)
+
     final_clf = RandomForestClassifier(
-        n_estimators=160,
-        max_depth=5,
-        min_samples_leaf=20,
+        n_estimators=140,
+        max_depth=6,
+        min_samples_leaf=25,
         random_state=42,
         n_jobs=1,
     )
-    final_clf.fit(labeled[FEATURE_COLS].fillna(0.0), labeled["y_drop_14d"].astype(int))
+    final_clf.fit(labeled[FEATURE_COLS].fillna(0.0), labeled["y_drop_14d"].astype(int), sample_weight=sw_all)
 
     # 條件式歷史平均降幅（發生降價時的中位數降幅 %，供估算可能省下的金額）
     pos_rows = labeled[labeled["y_drop_14d"] == 1.0]
@@ -410,3 +447,57 @@ def train_and_predict_drop_14d(
         "market_median_prob_pct": round(med_prob * 100.0, 1),
     }
     return predictions, report
+
+
+def precompute_and_save_ml_forecast(
+    quotes_df: pd.DataFrame,
+    horizon_days: int = 14,
+    db_path: Path | str = DB_PATH,
+) -> tuple[dict[str, dict], dict]:
+    """於每日排程或資料同步後預先訓練 ML 模型並寫入 SQLite app_meta，讓前台冷啟動 0.01 秒秒開。"""
+    preds, report = train_and_predict_drop_14d(quotes_df, horizon_days=horizon_days)
+    payload = {
+        "fingerprint": _compute_quotes_fingerprint(quotes_df),
+        "horizon_days": horizon_days,
+        "predictions": preds,
+        "report": report,
+    }
+    set_meta(ML_CACHE_META_KEY, json.dumps(payload, ensure_ascii=False), db_path=db_path)
+    return preds, report
+
+
+def load_or_compute_ml_forecast(
+    quotes_df: pd.DataFrame,
+    horizon_days: int = 14,
+    db_path: Path | str = DB_PATH,
+) -> tuple[dict[str, dict], dict]:
+    """優先從 SQLite 秒讀與目前報價指紋一致的預計算 ML 結果；若指紋不符或尚未預計算則即時訓練並回寫快取。"""
+    fp = _compute_quotes_fingerprint(quotes_df)
+    try:
+        raw = get_meta(ML_CACHE_META_KEY, db_path=db_path)
+        if raw:
+            cached = json.loads(raw)
+            if (
+                isinstance(cached, dict)
+                and cached.get("fingerprint") == fp
+                and int(cached.get("horizon_days", 14)) == horizon_days
+                and isinstance(cached.get("predictions"), dict)
+                and isinstance(cached.get("report"), dict)
+            ):
+                return cached["predictions"], cached["report"]
+    except Exception:
+        pass
+
+    preds, report = train_and_predict_drop_14d(quotes_df, horizon_days=horizon_days)
+    try:
+        if Path(db_path).exists():
+            payload = {
+                "fingerprint": fp,
+                "horizon_days": horizon_days,
+                "predictions": preds,
+                "report": report,
+            }
+            set_meta(ML_CACHE_META_KEY, json.dumps(payload, ensure_ascii=False), db_path=db_path)
+    except Exception:
+        pass
+    return preds, report

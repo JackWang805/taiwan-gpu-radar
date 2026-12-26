@@ -378,8 +378,9 @@ def scrape_pc_stonks_history(
             return ScrapeReport(store="原價屋時光機", success=False, error="無法取得歷史快照清單")
 
         now_ts = int(snaps[-1]["t"])
-        # 取多點時間快照以涵蓋近期上下架的所有目標型號
-        offsets = sorted({0, 30, 60, 90, min(days_back, 150)})
+        # 依 days_back 等距取樣多點時間快照（每 45 天一點），涵蓋整段期間曾上架的所有目標型號
+        step = 30 if days_back <= 150 else 45
+        offsets = sorted(set(range(0, max(1, days_back) + 1, step)) | {days_back})
         ref_snaps: dict[int, dict] = {}
         for d_ago in offsets:
             target_t = now_ts - d_ago * 86400
