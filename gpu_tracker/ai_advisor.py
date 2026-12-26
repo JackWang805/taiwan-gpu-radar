@@ -16,6 +16,7 @@ import pandas as pd
 import requests
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+FALLBACK_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
 
 
 def find_best_alternatives(
@@ -315,46 +316,84 @@ def ask_gemini_verdict(
         '- "alternative_tip": 字串（45 字內，從 real_same_budget_alternatives 挑最值得對比的一張卡並說明價差；若無則說明本卡已屬同價位首選）\n'
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.25,
-            "maxOutputTokens": 512,
+            "maxOutputTokens": 1024,
             "responseMimeType": "application/json",
         },
     }
+    # 使用官方建議的 x-goog-api-key Header 傳遞金鑰，避免出現在任何 URL 或錯誤訊息中
+    headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
 
-    try:
-        resp = requests.post(url, params={"key": key}, json=body, timeout=timeout)
-        resp.raise_for_status()
-        data = resp.json()
-        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = _extract_json_object(raw_text)
+    # 自動依序嘗試首選模型與免費額度備援模型（僅在 404 / 429 / 503 時自動切換下一模型）
+    candidate_models: list[str] = []
+    for m in (model, *FALLBACK_GEMINI_MODELS):
+        m_clean = str(m or "").strip()
+        if m_clean and m_clean not in candidate_models:
+            candidate_models.append(m_clean)
 
-        score_val = round(max(1.0, min(10.0, float(parsed.get("score", 7.0)))), 1)
-        pros = [str(x).strip() for x in (parsed.get("pros") or []) if str(x).strip()][:2]
-        cons = [str(x).strip() for x in (parsed.get("cons") or []) if str(x).strip()][:2]
-        if not pros or not cons:
-            raise ValueError("AI 回傳欄位不完整")
+    last_err_summary = ""
+    for cand_model in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
+        try:
+            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+            status_code = int(getattr(resp, "status_code", 200))
+            if status_code >= 400:
+                err_status = ""
+                err_hint = ""
+                try:
+                    err_obj = resp.json().get("error", {})
+                    err_status = str(err_obj.get("status") or "").strip()
+                    raw_msg = str(err_obj.get("message") or "").strip()
+                    # 僅保留簡短安全摘要，絕不輸出任何金鑰字樣
+                    if "API key" in raw_msg or "API_KEY" in raw_msg:
+                        err_hint = "金鑰無效或格式含多餘空白/引號"
+                    elif status_code == 429:
+                        err_hint = "達免費頻率/額度上限"
+                    elif status_code == 404:
+                        err_hint = "模型暫不支援"
+                    elif status_code == 403:
+                        err_hint = "專案未啟用權限或地區限制"
+                except Exception:
+                    pass
+                last_err_summary = f"HTTP {status_code}" + (f" {err_status}" if err_status else "") + (f"（{err_hint}）" if err_hint else "")
+                # 若為 404（模型不可用）/ 429（額度滿）/ 503（過載），嘗試下一個備援模型
+                if status_code in (404, 429, 503):
+                    continue
+                break
 
-        return {
-            "score": score_val,
-            "verdict": str(parsed.get("verdict") or "可買，但有更香選擇").strip(),
-            "one_liner": str(parsed.get("one_liner") or "").strip(),
-            "pros": pros,
-            "cons": cons,
-            "alternative_tip": str(parsed.get("alternative_tip") or "").strip(),
-            "source": f"gemini:{model}",
-            "has_ml": bool(ml_pred),
-            "note": "",
-        }
-    except Exception as exc:
-        return build_rule_based_verdict(
-            sku_row,
-            alternatives,
-            use_case=use_case,
-            urgency=urgency,
-            fallback_note=f"Gemini API 暫時無法回應（已自動切換內建 ML＋規則引擎：{type(exc).__name__}）",
-            ml_pred=ml_pred,
-        )
+            data = resp.json()
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = _extract_json_object(raw_text)
+
+            score_val = round(max(1.0, min(10.0, float(parsed.get("score", 7.0)))), 1)
+            pros = [str(x).strip() for x in (parsed.get("pros") or []) if str(x).strip()][:2]
+            cons = [str(x).strip() for x in (parsed.get("cons") or []) if str(x).strip()][:2]
+            if not pros or not cons:
+                raise ValueError("AI 回傳欄位不完整")
+
+            return {
+                "score": score_val,
+                "verdict": str(parsed.get("verdict") or "可買，但有更香選擇").strip(),
+                "one_liner": str(parsed.get("one_liner") or "").strip(),
+                "pros": pros,
+                "cons": cons,
+                "alternative_tip": str(parsed.get("alternative_tip") or "").strip(),
+                "source": f"gemini:{cand_model}",
+                "has_ml": bool(ml_pred),
+                "note": "",
+            }
+        except Exception as exc:
+            last_err_summary = type(exc).__name__
+            continue
+
+    return build_rule_based_verdict(
+        sku_row,
+        alternatives,
+        use_case=use_case,
+        urgency=urgency,
+        fallback_note=f"Gemini API 暫時無法回應（已自動切換內建 ML＋規則引擎：{last_err_summary or 'UnknownError'}）",
+        ml_pred=ml_pred,
+    )

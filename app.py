@@ -662,7 +662,11 @@ def _cached_ml_forecast(
     return train_and_predict_drop_14d(q_df, horizon_days=14)
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
+@st.cache_resource
+def _get_ai_verdict_store() -> dict:
+    return {}
+
+
 def _cached_ai_verdict(
     sku_key: str,
     as_of_date: str,
@@ -674,12 +678,20 @@ def _cached_ai_verdict(
     alts_json: str,
     ml_json: str = "",
 ) -> dict:
-    """全站 6 小時共用快取：同卡、同價、同情境全站僅呼叫 1 次 Gemini API。"""
-    _ = (sku_key, as_of_date, today_min_price, has_key)
+    """全站共用快取：成功評斷快取 6 小時，若 API 暫時異常僅短暫快取 15 秒避免鎖死。"""
+    import time as _time
+
+    cache_key = (sku_key, as_of_date, today_min_price, use_case, urgency, has_key)
+    store = _get_ai_verdict_store()
+    now_ts = _time.time()
+    cached = store.get(cache_key)
+    if cached and cached[0] > now_ts:
+        return cached[1]
+
     sku_series = pd.Series(json.loads(sku_payload_json))
     alts = json.loads(alts_json)
     ml_pred = json.loads(ml_json) if ml_json else None
-    return ask_gemini_verdict(
+    result = ask_gemini_verdict(
         sku_series,
         alts,
         use_case=use_case,
@@ -688,6 +700,12 @@ def _cached_ai_verdict(
         model=GEMINI_MODEL,
         ml_pred=ml_pred,
     )
+    is_transient_err = has_key and not str(result.get("source", "")).startswith("gemini:")
+    ttl_sec = 15.0 if is_transient_err else 21600.0
+    if len(store) >= 400:
+        store.clear()
+    store[cache_key] = (now_ts + ttl_sec, result)
+    return result
 
 
 @st.cache_resource
