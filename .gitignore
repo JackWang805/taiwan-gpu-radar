@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.streamlit/secrets.toml
 # 保留 data/gpu_prices.db（約 5.5 MB）隨專案部署至 GitHub / Streamlit Cloud，開站即有 120 天真實歷史
 data/*.log
 ~$*.docx

@@ -96,8 +96,9 @@ def build_rule_based_verdict(
     use_case: str = "2K 遊戲",
     urgency: str = "不急可等",
     fallback_note: str = "",
+    ml_pred: Optional[dict] = None,
 ) -> dict:
-    """本地量化規則評斷引擎（無 API Key 或 API 暫時無法連線時自動啟用，格式與 Gemini 回傳完全一致）。"""
+    """本地量化＋機器學習評斷引擎（無 API Key 或 API 暫時無法連線時自動啟用，格式與 Gemini 回傳完全一致）。"""
     pdr = float(sku_row["pdr_pct"]) if pd.notna(sku_row.get("pdr_pct")) else 0.0
     pct_120d = float(sku_row.get("price_percentile_120d") or 50.0)
     v_score = float(sku_row.get("value_score") or 65.0)
@@ -161,6 +162,24 @@ def build_rule_based_verdict(
     elif peer_rank > max(2, peer_count // 2):
         cons.append(f"屬偏高價散熱／超頻版本（同級第 {peer_rank}/{peer_count} 名），若不在意特定外觀，同晶片有更省錢的入門版。")
 
+    # 整合機器學習 14 天降價機率預測
+    if ml_pred:
+        ml_level = str(ml_pred.get("risk_level") or "")
+        ml_prob = float(ml_pred.get("drop_prob_pct") or 0.0)
+        ml_ratio = float(ml_pred.get("relative_risk_ratio") or 1.0)
+        ml_est = int(ml_pred.get("est_drop_twd") or 500)
+        ml_days = int(ml_pred.get("horizon_days") or 14)
+        if ml_level == "高":
+            score -= 0.8 if urgency == "不急可等" else 0.3
+            cons.insert(
+                0,
+                f"ML 預測未來 {ml_days} 天降價機率 {ml_prob:.1f}%（全場中位數 {ml_ratio:.1f} 倍，若回落估省 ~NT$ {ml_est:,}）。",
+            )
+        elif ml_level == "低":
+            score += 0.3
+            if diff_low > 300 and pdr >= 0:
+                pros[0] = f"ML 預測未來 {ml_days} 天降價機率僅 {ml_prob:.1f}%（近期抗跌、再跌空間有限）。"
+
     if not cons:
         cons.append("目前市場處於平盤區間而非大促銷低谷，若不急著裝機可搭配電商活動再省一筆。")
 
@@ -197,6 +216,7 @@ def build_rule_based_verdict(
         "cons": cons[:2],
         "alternative_tip": alt_tip,
         "source": "rule_fallback",
+        "has_ml": bool(ml_pred),
         "note": fallback_note,
     }
 
@@ -222,8 +242,9 @@ def ask_gemini_verdict(
     api_key: str = "",
     model: str = DEFAULT_GEMINI_MODEL,
     timeout: int = 18,
+    ml_pred: Optional[dict] = None,
 ) -> dict:
-    """呼叫 Google Gemini API 產生結構化台灣顯卡買手點評；無 Key 或失敗時自動降級為本地規則引擎。"""
+    """呼叫 Google Gemini API 產生結構化台灣顯卡買手點評；無 Key 或失敗時自動降級為本地 ML＋規則引擎。"""
     key = (api_key or "").strip()
     if not key:
         return build_rule_based_verdict(
@@ -231,7 +252,8 @@ def ask_gemini_verdict(
             alternatives,
             use_case=use_case,
             urgency=urgency,
-            fallback_note="未設定 GEMINI_API_KEY，目前以內建量化買手規則引擎即時運算。",
+            fallback_note="未設定 GEMINI_API_KEY，目前以內建 ML 降價模型＋量化買手引擎即時運算。" if ml_pred else "未設定 GEMINI_API_KEY，目前以內建量化買手規則引擎即時運算。",
+            ml_pred=ml_pred,
         )
 
     facts = {
@@ -265,6 +287,17 @@ def ask_gemini_verdict(
             else None
         ),
         "user_context": {"use_case": use_case, "urgency": urgency},
+        "ml_14d_drop_forecast": (
+            {
+                "drop_prob_pct": ml_pred.get("drop_prob_pct"),
+                "risk_level": ml_pred.get("risk_level"),
+                "relative_risk_ratio": ml_pred.get("relative_risk_ratio"),
+                "est_drop_twd_if_drops": ml_pred.get("est_drop_twd"),
+                "key_driver": ml_pred.get("driver"),
+            }
+            if ml_pred
+            else None
+        ),
         "real_same_budget_alternatives": alternatives,
     }
 
@@ -313,6 +346,7 @@ def ask_gemini_verdict(
             "cons": cons,
             "alternative_tip": str(parsed.get("alternative_tip") or "").strip(),
             "source": f"gemini:{model}",
+            "has_ml": bool(ml_pred),
             "note": "",
         }
     except Exception as exc:
@@ -321,5 +355,6 @@ def ask_gemini_verdict(
             alternatives,
             use_case=use_case,
             urgency=urgency,
-            fallback_note=f"Gemini API 暫時無法回應（已自動切換內建規則引擎：{type(exc).__name__}）",
+            fallback_note=f"Gemini API 暫時無法回應（已自動切換內建 ML＋規則引擎：{type(exc).__name__}）",
+            ml_pred=ml_pred,
         )

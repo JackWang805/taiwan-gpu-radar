@@ -578,3 +578,119 @@ class TestProductV2Upgrades:
         assert res["source"].startswith("gemini:")
         assert res["score"] == 7.6
         assert res["verdict"] == "可買，但有更香選擇"
+
+    def test_ml_drop_predictor_walk_forward_and_integration(self):
+        from gpu_tracker.ai_advisor import build_rule_based_verdict
+        from gpu_tracker.ml_predictor import train_and_predict_drop_14d
+
+        # 1) 小樣本時應安全回傳 insufficient_data，不可崩潰
+        tiny_df = pd.DataFrame(
+            [
+                {
+                    "quote_date": "2026-12-01",
+                    "store": "原價屋",
+                    "brand": "ASUS",
+                    "chip": "RTX 5070",
+                    "series": "DUAL",
+                    "vram_gb": 12,
+                    "sku_key": "ASUS RTX 5070 DUAL 12GB",
+                    "price_twd": 21990,
+                    "sale_type": "retail_single",
+                    "stock_status": "in_stock",
+                    "anomaly_flag": 0,
+                    "source_url": "",
+                    "data_source": "live",
+                    "raw_title": "ASUS RTX 5070 DUAL",
+                }
+            ]
+        )
+        preds_tiny, rep_tiny = train_and_predict_drop_14d(tiny_df)
+        assert preds_tiny == {}
+        assert rep_tiny["status"] == "insufficient_data"
+
+        # 2) 建構 90 天多款同通路價格序列（含高溢價後回檔的規律），驗證無前視偏差訓練、機率範圍與 AI 整合
+        rows = []
+        base_dt = pd.Timestamp("2026-09-01")
+        skus = [
+            ("ASUS RTX 5070 PRIME 12GB", "ASUS", "RTX 5070", "PRIME", 12, 22990),
+            ("MSI RTX 5070 VENTUS 12GB", "MSI", "RTX 5070", "VENTUS", 12, 21990),
+            ("GIGABYTE RX 9070 XT GAMING 16GB", "GIGABYTE", "RX 9070 XT", "GAMING", 16, 25990),
+            ("ASUS RTX 5060 DUAL 8GB", "ASUS", "RTX 5060", "DUAL", 8, 12990),
+        ]
+        for day in range(95):
+            qdate = (base_dt + pd.Timedelta(days=day)).strftime("%Y-%m-%d")
+            for sku_key, brand, chip, series, vram, base_p in skus:
+                # 每 25 天出現一次先漲後回檔的真實週期，確保有足夠正/負樣本
+                phase = day % 25
+                if phase < 8:
+                    price = base_p + 1800
+                elif phase < 16:
+                    price = base_p
+                else:
+                    price = base_p - 600
+                rows.append(
+                    {
+                        "quote_date": qdate,
+                        "store": "原價屋",
+                        "brand": brand,
+                        "chip": chip,
+                        "series": series,
+                        "vram_gb": vram,
+                        "sku_key": sku_key,
+                        "price_twd": price,
+                        "sale_type": "retail_single",
+                        "stock_status": "in_stock",
+                        "anomaly_flag": 0,
+                        "source_url": "",
+                        "data_source": "pc_stonks",
+                        "raw_title": sku_key,
+                    }
+                )
+
+        syn_df = pd.DataFrame(rows)
+        preds, report = train_and_predict_drop_14d(syn_df, horizon_days=14, min_obs_days=14)
+        assert report["status"] == "ok"
+        assert report["train_samples"] >= 120
+        assert report["positive_samples"] >= 10
+        assert len(report["top_features"]) == 6
+        assert len(preds) == len(skus)
+
+        sample_pred = preds["ASUS RTX 5070 PRIME 12GB"]
+        assert 0.0 <= sample_pred["drop_prob_pct"] <= 100.0
+        assert sample_pred["risk_level"] in ("高", "中", "低")
+        assert sample_pred["est_drop_twd"] >= 300
+        assert sample_pred["one_liner"]
+
+        # 3) 確認 ML 高風險預測正確連動到 AI 買手評斷（降分並產生 ML 警告）
+        dummy_row = pd.Series(
+            {
+                "sku_key": "ASUS RTX 5070 PRIME 12GB",
+                "display_name": "華碩 ASUS｜RTX 5070 PRIME (12GB)",
+                "chip": "RTX 5070",
+                "peer_group": "RTX 5070",
+                "vendor": "NVIDIA",
+                "vram_gb": 12,
+                "today_min_price": 24790,
+                "best_store": "原價屋",
+                "pdr_pct": 1.0,
+                "price_diff_twd": 200,
+                "price_percentile_120d": 50.0,
+                "value_score": 75.0,
+                "peer_rank": 1,
+                "peer_count": 5,
+                "diff_from_hist_low": 1800,
+                "fps_4k": 60,
+            }
+        )
+        high_ml = {
+            "horizon_days": 14,
+            "drop_prob_pct": 22.5,
+            "relative_risk_ratio": 4.2,
+            "risk_level": "高",
+            "est_drop_twd": 1200,
+        }
+        v_plain = build_rule_based_verdict(dummy_row, [], use_case="2K 遊戲", urgency="不急可等", ml_pred=None)
+        v_ml = build_rule_based_verdict(dummy_row, [], use_case="2K 遊戲", urgency="不急可等", ml_pred=high_ml)
+        assert v_ml["has_ml"] is True
+        assert v_ml["score"] < v_plain["score"]
+        assert any("ML 預測" in c for c in v_ml["cons"])

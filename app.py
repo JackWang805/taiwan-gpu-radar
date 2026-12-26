@@ -23,6 +23,7 @@ import streamlit as st
 
 from gpu_tracker.ai_advisor import ask_gemini_verdict, find_best_alternatives
 from gpu_tracker.backtest import run_threshold_sensitivity, run_walk_forward_backtest
+from gpu_tracker.ml_predictor import train_and_predict_drop_14d
 from gpu_tracker.config import (
     CHIP_CONSUMER_SPECS,
     DB_PATH,
@@ -435,6 +436,32 @@ section[data-testid="stSidebar"] .block-container {
     color: #64748B;
 }
 
+/* 極簡 ML 14 天降價機率預測條 */
+.ml-forecast-strip {
+    margin-top: 0.6rem;
+    padding: 0.5rem 0.85rem;
+    border-radius: 10px;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-left: 3.5px solid var(--ml-accent, #2563EB);
+    font-size: 0.82rem;
+    color: #334155;
+    line-height: 1.5;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 0.55rem;
+}
+.ml-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+
 .section-title {
     font-size: 1.02rem;
     font-weight: 700;
@@ -625,6 +652,16 @@ def _cached_sensitivity(
     return run_threshold_sensitivity(q_df, b_df, thresholds=[3.0, 5.0, 7.0], horizon_days=horizon_days)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_ml_forecast(
+    db_ver: float,
+    sources_tuple: tuple[str, ...],
+    chips_tuple: tuple[str, ...],
+) -> tuple[dict[str, dict], dict]:
+    q_df, _ = _cached_load_data(db_ver, sources_tuple, chips_tuple)
+    return train_and_predict_drop_14d(q_df, horizon_days=14)
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def _cached_ai_verdict(
     sku_key: str,
@@ -635,11 +672,13 @@ def _cached_ai_verdict(
     has_key: bool,
     sku_payload_json: str,
     alts_json: str,
+    ml_json: str = "",
 ) -> dict:
     """全站 6 小時共用快取：同卡、同價、同情境全站僅呼叫 1 次 Gemini API。"""
     _ = (sku_key, as_of_date, today_min_price, has_key)
     sku_series = pd.Series(json.loads(sku_payload_json))
     alts = json.loads(alts_json)
+    ml_pred = json.loads(ml_json) if ml_json else None
     return ask_gemini_verdict(
         sku_series,
         alts,
@@ -647,6 +686,7 @@ def _cached_ai_verdict(
         urgency=urgency,
         api_key=GEMINI_API_KEY if has_key else "",
         model=GEMINI_MODEL,
+        ml_pred=ml_pred,
     )
 
 
@@ -758,6 +798,22 @@ def _render_price_thermometer(row: pd.Series) -> str:
     )
 
 
+def _render_ml_forecast_strip(ml_pred: dict | None) -> str:
+    """極簡 1 行機器學習 14 天降價機率預測條。"""
+    if not ml_pred:
+        return ""
+    accent = str(ml_pred.get("risk_color") or "#2563EB")
+    prob = float(ml_pred.get("drop_prob_pct") or 0.0)
+    level = html.escape(str(ml_pred.get("risk_level") or "低"))
+    one_liner = html.escape(str(ml_pred.get("one_liner") or ""))
+    return (
+        f"<div class='ml-forecast-strip' style='--ml-accent:{accent};'>"
+        f"<span class='ml-pill' style='background:{accent};'>🤖 ML 14天降價機率 {prob:.1f}%（{level}）</span>"
+        f"<span>{one_liner}</span>"
+        "</div>"
+    )
+
+
 def _render_ai_verdict_card(result: dict) -> str:
     sc = float(result.get("score", 7.0))
     badge_bg = "#16A34A" if sc >= 8.0 else ("#CA8A04" if sc >= 6.4 else "#DC2626")
@@ -767,7 +823,12 @@ def _render_ai_verdict_card(result: dict) -> str:
     cons_html = "".join(f"<li>⚠️ {html.escape(str(c))}</li>" for c in (result.get("cons") or []))
     alt_tip = html.escape(str(result.get("alternative_tip") or ""))
     src = str(result.get("source") or "")
-    src_lbl = f"由 {src.replace('gemini:', 'Google ')} 即時評斷（6 小時全站快取）" if src.startswith("gemini:") else "由內建量化買手規則引擎即時評斷"
+    has_ml = bool(result.get("has_ml"))
+    if src.startswith("gemini:"):
+        ml_tag = "＋ML 降價預測" if has_ml else ""
+        src_lbl = f"由 {src.replace('gemini:', 'Google ')}{ml_tag} 即時評斷（6 小時全站快取）"
+    else:
+        src_lbl = "由內建 ML 降價預測＋量化買手引擎即時評斷" if has_ml else "由內建量化買手規則引擎即時評斷"
     note = str(result.get("note") or "").strip()
     foot_txt = f"{src_lbl}" + (f" · {note}" if note else "")
     return (
@@ -978,6 +1039,7 @@ latest_db_date = str(quotes_df["quote_date"].max())
 tracked_total_days = int(quotes_df["quote_date"].nunique())
 
 eval_df_all = _cached_evaluate(db_ver, sources_tuple, chips_tuple, float(ecommerce_cashback_pct))
+ml_preds_map, ml_model_report = _cached_ml_forecast(db_ver, sources_tuple, chips_tuple)
 eval_df = eval_df_all.copy()
 if not eval_df.empty:
     latest_global_dt = pd.to_datetime(eval_df["as_of_date"]).max()
@@ -1209,6 +1271,7 @@ with tab_buy:
         sig_bg = SIGNAL_BG_SOFT[sig]
         stock_badge = "✅ 單卡現貨" if sku_row["has_retail_in_stock"] else "⚠️ 暫時缺貨"
         img_url = str(sku_row.get("image_url") or "").strip()
+        sku_ml_pred = ml_preds_map.get(str(sku_row["sku_key"]))
 
         card_html = f"""
         <div class="spotlight-card">
@@ -1227,6 +1290,7 @@ with tab_buy:
             <div class="advice-box" style="--accent:{sig_color};--bg-soft:{sig_bg};">
                 <strong>💬 買手結論：</strong>{html.escape(str(sku_row['advice']))}
             </div>
+            {_render_ml_forecast_strip(sku_ml_pred)}
         </div>
         """
         if img_url:
@@ -1318,7 +1382,7 @@ with tab_buy:
                     k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
                     for k, v in sku_row.to_dict().items()
                 }
-                with st.spinner("🤖 AI 買手正在比對 120 天歷史價、規格與同價位競品..."):
+                with st.spinner("🤖 AI 買手正在比對 120 天歷史價、ML 降價機率、規格與同價位競品..."):
                     st.session_state[ai_state_key] = _cached_ai_verdict(
                         sku_key=str(sku_row["sku_key"]),
                         as_of_date=str(sku_row["as_of_date"]),
@@ -1328,6 +1392,7 @@ with tab_buy:
                         has_key=bool(GEMINI_API_KEY),
                         sku_payload_json=json.dumps(sku_clean_dict, ensure_ascii=False),
                         alts_json=json.dumps(alts, ensure_ascii=False),
+                        ml_json=json.dumps(sku_ml_pred, ensure_ascii=False) if sku_ml_pred else "",
                     )
                     st.session_state["ai_verdict_req_count"] += 1
 
@@ -1891,6 +1956,55 @@ with tab_trust:
             sens_df = _cached_sensitivity(db_ver, sources_tuple, chips_tuple, horizon)
             st.dataframe(sens_df, width="stretch", hide_index=True)
             st.download_button("📥 下載門檻回測表 (CSV)", data=sens_df.to_csv(index=False).encode("utf-8-sig"), file_name=f"gpu_backtest_{dt.date.today().isoformat()}.csv", mime="text/csv")
+
+    st.divider()
+    st.markdown("<div class='section-title'>🤖 機器學習 14 天降價機率模型（Walk-Forward 樣本外稽核）</div>", unsafe_allow_html=True)
+    if ml_model_report.get("status") == "ok":
+        m1, m2, m3, m4 = st.columns(4)
+        m1.markdown(
+            _render_kpi_card(
+                "訓練樣本數（同通路）",
+                f"{ml_model_report['train_samples']:,} 筆",
+                f"實質降價事件 {ml_model_report['positive_samples']:,} 筆（{ml_model_report['base_drop_rate_pct']:.1f}%）",
+                "#2563EB",
+            ),
+            unsafe_allow_html=True,
+        )
+        m2.markdown(
+            _render_kpi_card(
+                "Top 10% 預測命中倍數",
+                f"{ml_model_report['top10_lift']:.2f}x" if ml_model_report.get("top10_lift") else "N/A",
+                f"{ml_model_report['cv_folds']} 折滾動時間序（含 14 天隔離期）",
+                "#16A34A",
+            ),
+            unsafe_allow_html=True,
+        )
+        m3.markdown(
+            _render_kpi_card(
+                "樣本外 ROC-AUC / Brier",
+                f"{ml_model_report['roc_auc']:.3f}" if ml_model_report.get("roc_auc") else "N/A",
+                f"機率校準誤差 Brier = {ml_model_report['brier_score']:.4f}" if ml_model_report.get("brier_score") is not None else "",
+                "#7C3AED",
+            ),
+            unsafe_allow_html=True,
+        )
+        m4.markdown(
+            _render_kpi_card(
+                "降價時歷史中位數省下",
+                f"NT$ {ml_model_report['median_drop_twd']:,}",
+                f"平均降幅約 {ml_model_report['median_drop_pct']:.1f}% · 已預測 {ml_model_report['predicted_skus']} 款",
+                "#CA8A04",
+            ),
+            unsafe_allow_html=True,
+        )
+        with st.expander("🔍 查看機器學習關鍵特徵權重（Top 6）", expanded=False):
+            feat_df = pd.DataFrame(ml_model_report["top_features"]).rename(
+                columns={"label_zh": "價格特徵", "importance_pct": "模型權重 (%)"}
+            )
+            st.dataframe(feat_df[["價格特徵", "模型權重 (%)"]], width="stretch", hide_index=True)
+            st.caption("模型說明：採正則化隨機森林（RandomForestClassifier, max_depth=5），嚴格僅使用同通路歷史特徵與 14 天時間序隔離驗證，確保零未來資料洩漏。")
+    else:
+        st.info(ml_model_report.get("message", "目前歷史樣本數不足，暫無法訓練機器學習模型。"))
 
     st.divider()
     st.markdown("<div class='section-title'>🛡️ 防坑過濾與異常把關統計（已隔離不污染均價）</div>", unsafe_allow_html=True)
