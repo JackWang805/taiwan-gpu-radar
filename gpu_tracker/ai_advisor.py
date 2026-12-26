@@ -16,7 +16,51 @@ import pandas as pd
 import requests
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-FALLBACK_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+FALLBACK_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite")
+_DISCOVERED_MODELS_CACHE: list[str] = []
+
+
+def _discover_gemini_models(api_key: str, timeout: int = 8) -> list[str]:
+    """透過官方 ListModels API 自動偵測此金鑰目前可用的最新 Gemini Flash 模型清單。"""
+    if _DISCOVERED_MODELS_CACHE:
+        return list(_DISCOVERED_MODELS_CACHE)
+    try:
+        resp = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=timeout,
+        )
+        if int(getattr(resp, "status_code", 500)) >= 400:
+            return []
+        models = resp.json().get("models") or []
+        candidates: list[str] = []
+        skip_tokens = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "aqa", "learnlm", "gemma")
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            raw_name = str(m.get("name") or "").replace("models/", "").strip()
+            low = raw_name.lower()
+            if not low.startswith("gemini") or any(tok in low for tok in skip_tokens):
+                continue
+            candidates.append(raw_name)
+
+        def _rank(name: str) -> tuple[int, str]:
+            low = name.lower()
+            if "flash" in low and "lite" not in low and "thinking" not in low and "exp" not in low:
+                return (0, name)
+            if "flash-lite" in low:
+                return (1, name)
+            if "flash" in low:
+                return (2, name)
+            return (3, name)
+
+        # 同優先級下反序讓版本號較新（如 3.x / 2.5）排前面
+        candidates.sort(key=lambda n: (_rank(n)[0], -ord(n[7]) if len(n) > 7 else 0, n))
+        _DISCOVERED_MODELS_CACHE.extend(candidates[:8])
+        return list(_DISCOVERED_MODELS_CACHE)
+    except Exception:
+        return []
 
 
 def find_best_alternatives(
@@ -246,7 +290,7 @@ def ask_gemini_verdict(
     ml_pred: Optional[dict] = None,
 ) -> dict:
     """呼叫 Google Gemini API 產生結構化台灣顯卡買手點評；無 Key 或失敗時自動降級為本地 ML＋規則引擎。"""
-    key = (api_key or "").strip()
+    key = (api_key or "").strip().strip('"').strip("'")
     if not key:
         return build_rule_based_verdict(
             sku_row,
@@ -327,45 +371,57 @@ def ask_gemini_verdict(
     # 使用官方建議的 x-goog-api-key Header 傳遞金鑰，避免出現在任何 URL 或錯誤訊息中
     headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
 
-    # 自動依序嘗試首選模型與免費額度備援模型（僅在 404 / 429 / 503 時自動切換下一模型）
+    # 自動依序嘗試首選模型、備援模型；若遇 404/429 自動向 Google ListModels 探索可用最新模型
     candidate_models: list[str] = []
     for m in (model, *FALLBACK_GEMINI_MODELS):
         m_clean = str(m or "").strip()
         if m_clean and m_clean not in candidate_models:
             candidate_models.append(m_clean)
 
-    last_err_summary = ""
-    for cand_model in candidate_models:
+    err_trace: list[str] = []
+    tried: set[str] = set()
+    discovered_added = False
+    idx = 0
+    while idx < len(candidate_models):
+        cand_model = candidate_models[idx]
+        idx += 1
+        if cand_model in tried:
+            continue
+        tried.add(cand_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             status_code = int(getattr(resp, "status_code", 200))
             if status_code >= 400:
-                err_status = ""
                 err_hint = ""
                 try:
                     err_obj = resp.json().get("error", {})
-                    err_status = str(err_obj.get("status") or "").strip()
                     raw_msg = str(err_obj.get("message") or "").strip()
-                    # 僅保留簡短安全摘要，絕不輸出任何金鑰字樣
                     if "API key" in raw_msg or "API_KEY" in raw_msg:
-                        err_hint = "金鑰無效或格式含多餘空白/引號"
+                        err_hint = "金鑰無效"
                     elif status_code == 429:
-                        err_hint = "達免費頻率/額度上限"
+                        err_hint = "額度滿"
                     elif status_code == 404:
-                        err_hint = "模型暫不支援"
+                        err_hint = "無此模型"
                     elif status_code == 403:
-                        err_hint = "專案未啟用權限或地區限制"
+                        err_hint = "權限不足"
                 except Exception:
                     pass
-                last_err_summary = f"HTTP {status_code}" + (f" {err_status}" if err_status else "") + (f"（{err_hint}）" if err_hint else "")
-                # 若為 404（模型不可用）/ 429（額度滿）/ 503（過載），嘗試下一個備援模型
+                err_trace.append(f"{cand_model}:{status_code}" + (f"({err_hint})" if err_hint else ""))
                 if status_code in (404, 429, 503):
+                    if not discovered_added and len(tried) >= 2:
+                        discovered_added = True
+                        for dm in _discover_gemini_models(key, timeout=min(8, timeout)):
+                            if dm not in tried and dm not in candidate_models and len(candidate_models) < 6:
+                                candidate_models.append(dm)
                     continue
                 break
 
             data = resp.json()
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parts = data["candidates"][0]["content"]["parts"]
+            raw_text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))
+            if not raw_text.strip():
+                raw_text = str(parts[-1].get("text") or "")
             parsed = _extract_json_object(raw_text)
 
             score_val = round(max(1.0, min(10.0, float(parsed.get("score", 7.0)))), 1)
@@ -386,14 +442,15 @@ def ask_gemini_verdict(
                 "note": "",
             }
         except Exception as exc:
-            last_err_summary = type(exc).__name__
+            err_trace.append(f"{cand_model}:{type(exc).__name__}")
             continue
 
+    last_err_summary = " / ".join(err_trace[:4]) or "UnknownError"
     return build_rule_based_verdict(
         sku_row,
         alternatives,
         use_case=use_case,
         urgency=urgency,
-        fallback_note=f"Gemini API 暫時無法回應（已自動切換內建 ML＋規則引擎：{last_err_summary or 'UnknownError'}）",
+        fallback_note=f"Gemini API 暫時無法回應（已自動切換內建 ML＋規則引擎：{last_err_summary}）",
         ml_pred=ml_pred,
     )
