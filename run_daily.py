@@ -33,7 +33,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="顯示卡價格追蹤每日更新與推播工具")
     parser.add_argument("--seed", action="store_true", help="產生並寫入 90 天模擬歷史報價資料")
     parser.add_argument("--live", action="store_true", help="執行台灣通路即時爬蟲（預設若未指定參數則執行即時爬蟲）")
-    parser.add_argument("--stonks", action="store_true", help="從 pc.stonks.tw 抓取近 N 天原價屋真實歷史報價")
+    parser.add_argument("--stonks", action="store_true", help="從 pc.stonks.tw 擷取並補齊近 N 天原價屋真實歷史報價（預設增量合併不清空舊紀錄）")
+    parser.add_argument("--reset-stonks", action="store_true", help="搭配 --stonks 先清空既有 pc_stonks 歷史後重建")
     parser.add_argument("--days", type=int, default=120, help="搭配 --stonks 指定回溯天數（預設 120 天）")
     parser.add_argument("--csv", type=str, default="", help="匯入歷史 CSV 檔案路徑")
     parser.add_argument("--date", type=str, default="", help="指定報價日期（YYYY-MM-DD，預設為今天）")
@@ -54,9 +55,11 @@ def main() -> None:
         print(f"[原價屋時光機] 正在從 pc.stonks.tw 擷取近 {args.days} 天真實歷史價格（含 NVIDIA + AMD）...")
         s_rep = scrape_pc_stonks_history(days_back=args.days)
         if s_rep.success:
-            delete_by_data_source("pc_stonks")
+            if args.reset_stonks:
+                deleted_s = delete_by_data_source("pc_stonks")
+                print(f"  - 已清除舊 pc_stonks 紀錄 {deleted_s} 筆準備重建")
             written = upsert_quotes(s_rep.records)
-            print(f"  - {s_rep.store}: 成功（追蹤 {s_rep.raw_count} 款型號 -> 寫入 {written} 筆真實歷史報價）{s_rep.error}")
+            print(f"  - {s_rep.store}: 成功（追蹤 {s_rep.raw_count} 款型號 -> 寫入/更新 {written} 筆真實歷史報價）{s_rep.error}")
         else:
             print(f"  - {s_rep.store}: 失敗（{s_rep.error}）")
 
