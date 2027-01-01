@@ -102,12 +102,29 @@ def _first_non_empty(series: pd.Series) -> str:
     return ""
 
 
+def _is_multi_combo_title(title: str) -> bool:
+    t = str(title or "")
+    return any(k in t for k in ("+", "＋", "組合包", "主機板", "電源", "PSU", "螢幕", "套裝"))
+
+
+def _pick_best_image_url(df: pd.DataFrame) -> str:
+    """從報價列挑選最佳商品圖：優先單卡非組合包品名、再依最新日期排序。"""
+    if df is None or df.empty or "image_url" not in df.columns:
+        return ""
+    valid = df[df["image_url"].fillna("").astype(str).str.strip().ne("")].copy()
+    if valid.empty:
+        return ""
+    valid["_is_combo_img"] = valid["raw_title"].astype(str).map(_is_multi_combo_title)
+    valid = valid.sort_values(["_is_combo_img", "quote_date"], ascending=[True, False])
+    return _first_non_empty(valid["image_url"])
+
+
 def _resolve_sku_specs(grp: pd.DataFrame) -> dict:
     """從該 SKU 的所有報價列（優先較新日期與具規格欄位者）彙整商品圖、卡長、散熱型態、保固與白色標籤。"""
     ordered = grp.sort_values("quote_date", ascending=False)
     titles = ordered["raw_title"].astype(str).tolist()
 
-    image_url = _first_non_empty(ordered["image_url"]) if "image_url" in ordered.columns else ""
+    image_url = _pick_best_image_url(ordered)
 
     length_cm: Optional[float] = None
     if "length_cm" in ordered.columns:
@@ -320,6 +337,18 @@ def evaluate_all_skus(
 
     cb_ratio = max(0.0, min(0.30, float(ecommerce_cashback_pct) / 100.0))
 
+    # 若部分單卡型號（如僅原價屋販售）於單卡列無商品圖，可安全借用同 SKU 非異常報價（如欣亞／PChome 搭機列）之官方圖
+    fallback_image_map: dict[str, str] = {}
+    if "image_url" in quotes_df.columns:
+        img_pool = quotes_df[
+            (quotes_df["anomaly_flag"] == 0)
+            & quotes_df["image_url"].fillna("").astype(str).str.strip().ne("")
+        ]
+        for s_key, s_grp in img_pool.groupby("sku_key"):
+            picked = _pick_best_image_url(s_grp)
+            if picked:
+                fallback_image_map[str(s_key)] = picked
+
     pre_rows: list[dict] = []
     for sku_key, grp in hist.groupby("sku_key"):
         daily_all = (
@@ -497,7 +526,7 @@ def evaluate_all_skus(
                 "fps_1440p": c_spec.get("fps_1440p"),
                 "fps_4k": c_spec.get("fps_4k"),
                 **gta6_spec,
-                "image_url": specs["image_url"],
+                "image_url": specs["image_url"] or fallback_image_map.get(str(sku_key), ""),
                 "length_cm": specs["length_cm"],
                 "cooling_type": specs["cooling_type"],
                 "warranty_years": specs["warranty_years"],
