@@ -1245,6 +1245,7 @@ def _style_plotly(fig: go.Figure, height: int = 365) -> go.Figure:
             "showgrid": False,
             "linecolor": "#2D313B",
             "tickfont": {"color": "#6B7280"},
+            "automargin": True,
         },
         yaxis={
             "gridcolor": "#252932",
@@ -1629,7 +1630,7 @@ with tab_buy:
 
         with bento_top_l:
             img_block = (
-                f"<div class='c-photo-stage'><img src='{html.escape(img_url)}' alt='{html.escape(str(sku_row['display_name']))}' /></div>"
+                f"<div class='c-photo-stage'><img src='{html.escape(img_url)}' alt='{html.escape(str(sku_row['display_name']))}' loading='lazy' referrerpolicy='no-referrer' /></div>"
                 if img_url
                 else f"<div class='c-photo-empty'><span style='font-size:1.1rem;font-weight:700;color:#9CA3AF;'>{html.escape(str(sku_row['chip']))}</span><span>{html.escape(str(sku_row['brand_zh']))} · 暫無官方縮圖</span></div>"
             )
@@ -1690,14 +1691,17 @@ with tab_buy:
         b_row = chip_bundle_df[chip_bundle_df["sku_key"] == selected_sku].iloc[0]
         selected_vram_for_floor = int(b_row["vram_gb"]) if pd.notna(b_row["vram_gb"]) and len(combined_vrams) > 1 else None
         sku_row = b_row
+        b_img_url = str(b_row.get("image_url") or "").strip()
         with bento_top_l:
+            b_img_block = (
+                f"<div class='c-photo-stage'><img src='{html.escape(b_img_url)}' alt='{html.escape(str(b_row['display_name']))}' loading='lazy' referrerpolicy='no-referrer' /></div>"
+                if b_img_url
+                else f"<div class='c-photo-empty'><span style='font-size:1.1rem;font-weight:700;color:#9CA3AF;'>{html.escape(str(b_row['chip']))}</span><span>{html.escape(str(b_row['bundle_mode_label']))}</span></div>"
+            )
             st.markdown(
                 f"""
                 <div class="c-photo-panel">
-                    <div class="c-photo-empty">
-                        <span style="font-size:1.1rem;font-weight:700;color:#9CA3AF;">{html.escape(str(b_row['chip']))}</span>
-                        <span>{html.escape(str(b_row['bundle_mode_label']))}</span>
-                    </div>
+                    {b_img_block}
                     {_build_spec_tags_html(b_row)}
                 </div>
                 """,
@@ -1782,7 +1786,7 @@ with tab_buy:
                 y_max_fl = float(max(floor_df["median_price"].max(), floor_df["floor_price"].max())) * 1.05
                 _style_plotly(fig_fl, height=345)
                 fig_fl.update_layout(
-                    title={"text": f"歷史價格走勢 · {floor_label} 最低入場線", "y": 0.97, "yanchor": "top"},
+                    title={"text": f"最低入場線 · {floor_label}", "y": 0.97, "yanchor": "top"},
                     margin={"l": 16, "r": 16, "t": 72, "b": 34},
                     yaxis={"title": "", "tickformat": ",", "tickprefix": "NT$ ", "range": [y_min_fl, y_max_fl], "gridcolor": "#252932"},
                     hovermode="x unified",
@@ -1819,7 +1823,7 @@ with tab_buy:
                         fig.add_hline(y=float(msrp_v), line_dash="dashdot", line_color="#F59E0B", annotation_text=f"MSRP NT$ {int(msrp_v):,}", annotation_position="top right", annotation_font_color="#F59E0B")
                 _style_plotly(fig, height=345)
                 fig.update_layout(
-                    title={"text": f"歷史價格走勢 · {sku_row['display_name']}", "y": 0.97, "yanchor": "top"},
+                    title={"text": f"60日走勢 · {sku_row['chip']}", "y": 0.97, "yanchor": "top"},
                     margin={"l": 16, "r": 16, "t": 72, "b": 34},
                     yaxis={"title": "", "tickformat": ",", "tickprefix": "NT$ ", "gridcolor": "#252932"},
                     hovermode="x unified",
@@ -1847,7 +1851,7 @@ with tab_buy:
                     )
                 _style_plotly(fig_st, height=345)
                 fig_st.update_layout(
-                    title={"text": f"三通路分線比價 · {sku_row['display_name']}", "y": 0.97, "yanchor": "top"},
+                    title={"text": f"三通路比價 · {sku_row['chip']}", "y": 0.97, "yanchor": "top"},
                     margin={"l": 16, "r": 16, "t": 72, "b": 34},
                     yaxis={"title": "", "tickformat": ",", "tickprefix": "NT$ ", "gridcolor": "#252932"},
                     hovermode="x unified",
